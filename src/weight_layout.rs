@@ -17,7 +17,8 @@
 
 use magnetar_runtime::model::ModelTensorMetadata;
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionPayloadRange,
 };
 use std::collections::BTreeMap;
 
@@ -134,6 +135,17 @@ impl<S> TransposingPayloadSource<S> {
 impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
     for TransposingPayloadSource<S>
 {
+    fn map_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Option<std::sync::Arc<dyn MappedPayload>>, ProductionIngestionError> {
+        // A transposed tensor is not its stored bytes: no mapping of it.
+        if self.original_shapes.contains_key(&range.identity) {
+            return Ok(None);
+        }
+        self.inner.map_payload(range)
+    }
+
     fn read_payload(
         &self,
         range: &ProductionPayloadRange,

@@ -11,7 +11,8 @@
 
 use magnetar_runtime::model::ModelTensorMetadata;
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionPayloadRange,
 };
 
 const LM_HEAD: &str = "lm_head";
@@ -93,6 +94,16 @@ impl<S> DerivedLmHeadPayloadSource<S> {
 impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
     for DerivedLmHeadPayloadSource<S>
 {
+    fn map_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Option<std::sync::Arc<dyn MappedPayload>>, ProductionIngestionError> {
+        if range.identity == LM_HEAD {
+            return Ok(None);
+        }
+        self.inner.map_payload(range)
+    }
+
     fn read_payload(
         &self,
         range: &ProductionPayloadRange,

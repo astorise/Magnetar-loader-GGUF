@@ -12,7 +12,8 @@
 
 use magnetar_runtime::model::ModelTensorMetadata;
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionPayloadRange,
 };
 use std::collections::BTreeMap;
 
@@ -88,6 +89,17 @@ impl<S> RopeRowRestoringPayloadSource<S> {
 impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
     for RopeRowRestoringPayloadSource<S>
 {
+    fn map_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Option<std::sync::Arc<dyn MappedPayload>>, ProductionIngestionError> {
+        // A tensor whose rows are restored is not its stored bytes.
+        if self.rows.contains_key(&range.identity) {
+            return Ok(None);
+        }
+        self.inner.map_payload(range)
+    }
+
     fn read_payload(
         &self,
         range: &ProductionPayloadRange,

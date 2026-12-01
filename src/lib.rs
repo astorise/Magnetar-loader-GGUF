@@ -25,8 +25,11 @@
 mod config;
 mod derived_lm_head;
 mod layered_tensors;
+mod mapping;
 mod naming;
 mod quant_blocks;
+mod qwen4exp;
+mod qwen4exp_values;
 mod rope_rows;
 mod tokenizer;
 mod weight_layout;
@@ -101,11 +104,7 @@ fn sanitize_model_name(raw: &str) -> String {
 pub fn load_gguf_chat_template(
     source: &ProductionModelSource,
 ) -> Result<Option<String>, ProductionIngestionError> {
-    let path = source.resolve(GGUF_FILE_NAME).map_err(|_| {
-        ProductionIngestionError::RequiredPartMissing {
-            part: GGUF_FILE_NAME.to_string(),
-        }
-    })?;
+    let (path, _) = weights::primary_file(source)?;
     let artifact = weights::parse_header(&path)?;
     Ok(match artifact.metadata.get("tokenizer.chat_template") {
         Some(GgufMetadataValue::String(template)) => Some(template.clone()),
@@ -127,11 +126,7 @@ pub fn load_gguf_tokenizer(
     artifact_id: impl Into<String>,
     expected_vocab_size: Option<u64>,
 ) -> Result<GgufTokenizer, ProductionIngestionError> {
-    let path = source.resolve(GGUF_FILE_NAME).map_err(|_| {
-        ProductionIngestionError::RequiredPartMissing {
-            part: GGUF_FILE_NAME.to_string(),
-        }
-    })?;
+    let (path, _) = weights::primary_file(source)?;
     let artifact = weights::parse_header(&path)?;
     GgufTokenizer::from_gguf_metadata(&artifact.metadata, artifact_id, expected_vocab_size)
 }
@@ -146,6 +141,7 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
         source: &ProductionModelSource,
     ) -> Result<ProductionIngestionResult, ProductionIngestionError> {
         let (mut tensors, payload_source, metadata) = weights::discover_and_parse_weights(source)?;
+        let file_paths = payload_source.paths();
         if tensors.is_empty() {
             return Err(ProductionIngestionError::MalformedMetadata {
                 reason: "no tensors were discovered in this GGUF file".into(),
@@ -183,35 +179,40 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
             }
             None => None,
         };
-        architecture_config.layer_layout = config::layer_layout(
-            &metadata,
-            architecture,
-            &architecture_config,
-            |name| tensors.iter().any(|tensor| tensor.name == name),
-            rope_freqs.as_deref(),
-        )?;
-        (
-            architecture_config.final_logit_softcapping,
-            architecture_config.per_layer_input_size,
-        ) = config::architecture_options(&metadata, architecture);
-        architecture_config.mixture_of_experts =
-            config::mixture_of_experts(&metadata, architecture, |name| {
+        // `qwen4exp` declares all of these itself (`qwen4exp.rs`); the
+        // `gemma4`, `qwen2moe` and `deepseek2` readers below would take its
+        // per-layer keys for theirs.
+        if architecture != qwen4exp::ARCHITECTURE {
+            architecture_config.layer_layout = config::layer_layout(
+                &metadata,
+                architecture,
+                &architecture_config,
+                |name| tensors.iter().any(|tensor| tensor.name == name),
+                rope_freqs.as_deref(),
+            )?;
+            (
+                architecture_config.final_logit_softcapping,
+                architecture_config.per_layer_input_size,
+            ) = config::architecture_options(&metadata, architecture);
+            architecture_config.mixture_of_experts =
+                config::mixture_of_experts(&metadata, architecture, |name| {
+                    tensors
+                        .iter()
+                        .find(|tensor| tensor.name == name)
+                        .map(|tensor| tensor.shape.clone())
+                })?;
+            (
+                architecture_config.moe_layers,
+                architecture_config.expert_routing,
+            ) = config::expert_layers_and_routing(
+                &metadata,
+                architecture,
+                &architecture_config,
                 tensors
                     .iter()
-                    .find(|tensor| tensor.name == name)
-                    .map(|tensor| tensor.shape.clone())
-            })?;
-        (
-            architecture_config.moe_layers,
-            architecture_config.expert_routing,
-        ) = config::expert_layers_and_routing(
-            &metadata,
-            architecture,
-            &architecture_config,
-            tensors
-                .iter()
-                .any(|tensor| tensor.name.ends_with(".moe.selection_bias")),
-        )?;
+                    .any(|tensor| tensor.name.ends_with(".moe.selection_bias")),
+            )?;
+        }
         architecture_config.validate().map_err(|error| {
             ProductionIngestionError::MalformedMetadata {
                 reason: format!("GGUF layer layout or mixture of experts is inconsistent: {error}"),
@@ -233,6 +234,19 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
         // still in `[out, in]` orientation.
         let payload_source =
             layered_tensors::derive(&mut tensors, payload_source, &architecture_config)?;
+        // A `qwen4exp` file's decay and zero-centered norms are stored as
+        // llama.cpp's graph applies them (`qwen4exp_values.rs`), and its one
+        // n-gram table, kept outside the blocks, belongs to the n-gram layer.
+        let (renames, conversions) = if architecture == qwen4exp::ARCHITECTURE {
+            (
+                qwen4exp_values::place_ngram_table(&mut tensors, &architecture_config)?,
+                qwen4exp_values::plan(&mut tensors)?,
+            )
+        } else {
+            Default::default()
+        };
+        let payload_source =
+            qwen4exp_values::ConvertingPayloadSource::new(payload_source, conversions, renames);
         let payload_source = rope_rows::RopeRowRestoringPayloadSource::new(
             payload_source,
             &mut tensors,
@@ -280,13 +294,28 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
         // itself, honestly representing "this manifest is anchored to
         // this exact file's real bytes" without fabricating a fake
         // separate digest for a part boundary GGUF does not have.
-        let file_path = source.resolve(GGUF_FILE_NAME)?;
-        let file_length = fs::metadata(&file_path)
-            .map_err(|error| ProductionIngestionError::RequiredPartMissing {
-                part: format!("{GGUF_FILE_NAME} ({error})"),
-            })?
-            .len();
-        let file_digest = weights::file_digest(&file_path)?;
+        // A split set is anchored by every file's digest, in order.
+        let mut file_length = 0_u64;
+        let mut file_digests = Vec::new();
+        for file_path in &file_paths {
+            file_length += fs::metadata(file_path)
+                .map_err(|error| ProductionIngestionError::RequiredPartMissing {
+                    part: format!("{} ({error})", file_path.display()),
+                })?
+                .len();
+            file_digests.push(weights::file_digest(file_path)?);
+        }
+        let file_digest = match &file_digests[..] {
+            [only] => only.clone(),
+            several => ModelDigest::sha256(
+                several
+                    .iter()
+                    .map(|digest| format!("{}:{}", digest.algorithm, digest.value))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .as_bytes(),
+            ),
+        };
 
         let mut parts = BTreeMap::new();
         parts.insert(
@@ -1559,6 +1588,215 @@ mod tests {
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
         (tensor.shape.clone(), values)
+    }
+
+    fn f32_data(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    /// A small `qwen4exp` file: its keys give the layered, gated-delta,
+    /// mixture-of-experts decoder, and the two kinds of value it stores as
+    /// llama.cpp's graph applies them reach the Component converted (the
+    /// decay as `A_log`, the zero-centered norms without their offset).
+    #[test]
+    fn ingests_a_qwen4exp_file_and_converts_its_decay_and_norms() {
+        let u32_array = |key: &str, values: &[u32]| {
+            kv_array(
+                key,
+                4,
+                &values
+                    .iter()
+                    .map(|value| le_u32(*value))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut kv = vec![
+            kv_string("general.architecture", "qwen4exp"),
+            kv_float32("qwen4exp.rope.freq_base", 10_000_000.0),
+            kv_float32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6),
+            u32_array("qwen4exp.attention.compress_ratios", &[0, 0, 0, 2]),
+            u32_array("qwen4exp.rope.dimension_sections", &[1, 1, 0, 0]),
+        ];
+        for (name, value) in [
+            ("block_count", 4),
+            ("embedding_length", 8),
+            ("attention.head_count", 2),
+            ("attention.head_count_kv", 1),
+            ("attention.key_length", 4),
+            ("attention.value_length", 4),
+            ("rope.dimension_count", 2),
+            ("expert_count", 4),
+            ("expert_used_count", 2),
+            ("expert_feed_forward_length", 4),
+            ("expert_shared_feed_forward_length", 4),
+            ("ssm.conv_kernel", 2),
+            ("ssm.state_size", 4),
+            ("ssm.group_count", 2),
+            ("ssm.time_step_rank", 6),
+            ("ssm.inner_size", 24),
+            ("full_attention_interval", 4),
+            ("hyper_connection.count", 2),
+            ("hyper_connection.low_rank", 2),
+            ("attention.indexer.head_count", 2),
+            ("attention.indexer.key_length", 4),
+            ("attention.indexer.top_k", 8),
+            ("ple.ngram_size", 3),
+            ("ple.heads_per_ngram", 2),
+            ("ple.conv_kernel", 2),
+            ("ple.eos_token_id", 3),
+            ("embedding_length_per_layer_input", 2),
+        ] {
+            kv.push(kv_uint32(&format!("qwen4exp.{name}"), value));
+        }
+        kv.push(u32_array("qwen4exp.ple.layers", &[1]));
+        let tensors = [
+            TestTensor {
+                name: "token_embd.weight",
+                dimensions: vec![8, 16],
+                ggml_type: 0,
+                data: f32_data(&[0.0; 128]),
+            },
+            TestTensor {
+                name: "output.weight",
+                dimensions: vec![8, 16],
+                ggml_type: 0,
+                data: f32_data(&[0.0; 128]),
+            },
+            // -exp(A_log) for A_log = 0, ln 2, -1, 1, 0.5, -0.5.
+            TestTensor {
+                name: "blk.0.ssm_a",
+                dimensions: vec![6],
+                ggml_type: 0,
+                data: f32_data(&[
+                    -1.0,
+                    -2.0,
+                    -(-1.0_f32).exp(),
+                    -1.0_f32.exp(),
+                    -0.5_f32.exp(),
+                    -(-0.5_f32).exp(),
+                ]),
+            },
+            TestTensor {
+                name: "blk.0.ssm_norm.weight",
+                dimensions: vec![4],
+                ggml_type: 0,
+                data: f32_data(&[0.9, 1.0, 1.1, 1.2]),
+            },
+            // The zero-centered norm of a full-attention layer, stored as
+            // 1 + w for w = 0.25, -0.5, 0, 1.
+            TestTensor {
+                name: "blk.3.attn_q_norm.weight",
+                dimensions: vec![4],
+                ggml_type: 0,
+                data: f32_data(&[1.25, 0.5, 1.0, 2.0]),
+            },
+            TestTensor {
+                name: "output_hc_norm.weight",
+                dimensions: vec![16],
+                ggml_type: 0,
+                data: f32_data(&[1.5; 16]),
+            },
+            // The n-gram table, outside the blocks: three rows of 32 values
+            // in `IQ4_NL` (an `f16` scale of 0.5 and indices counting up).
+            TestTensor {
+                name: "per_layer_token_embd.weight",
+                dimensions: vec![32, 3],
+                ggml_type: 20,
+                data: (0..3_u8)
+                    .flat_map(|row| {
+                        [0x00, 0x38]
+                            .into_iter()
+                            .chain((0..16_u8).map(move |i| i.wrapping_mul(17).wrapping_add(row)))
+                    })
+                    .collect(),
+            },
+        ];
+        let result = ingest_bytes(build_gguf(&kv, &tensors, 32));
+        let config = result.manifest.architecture_config.as_ref().unwrap();
+        assert_eq!(config.num_hidden_layers, 4);
+        assert!(config.linear_attention.as_ref().unwrap().is_linear(0));
+        assert!(!config.linear_attention.as_ref().unwrap().is_linear(3));
+        assert_eq!(config.mixture_of_experts.unwrap().experts, 4);
+        assert_eq!(config.layer_layout.as_ref().unwrap().len(), 4);
+        assert_eq!(config.per_layer_input_size, None);
+        assert!(config.decoder_extensions.tiled_value_heads);
+
+        let (shape, a_log) = read_f32(&result, "layers.0.linear_attn.a_log");
+        assert_eq!(shape, [6]);
+        for (value, expected) in a_log.iter().zip([0.0, 2.0_f32.ln(), -1.0, 1.0, 0.5, -0.5]) {
+            assert!((value - expected).abs() < 1e-6, "{value} vs {expected}");
+        }
+        // The gated-delta layer's own norm is a plain weight.
+        assert_eq!(
+            read_f32(&result, "layers.0.linear_attn.norm").1,
+            [0.9, 1.0, 1.1, 1.2]
+        );
+        assert_eq!(
+            read_f32(&result, "layers.3.self_attn.q_norm").1,
+            [0.25, -0.5, 0.0, 1.0]
+        );
+        assert_eq!(read_f32(&result, "final_hyper.norm").1, [0.5; 16]);
+
+        // The table took its layer's name, and is read by row through the
+        // whole stack of sources, never whole.
+        let table = result
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == "layers.1.ple.table")
+            .expect("the n-gram table is the table of layer 1");
+        assert_eq!(table.shape, [3, 32]);
+        let range = magnetar_runtime::production_model_ingestion::ProductionPayloadRange {
+            identity: table.name.clone(),
+            offset: table.offset_bytes.unwrap(),
+            length: table.size_bytes.unwrap(),
+            digest: table.digest.clone(),
+        };
+        let stored = result.payload_source.read_payload(&range).unwrap();
+        let mapped = result
+            .payload_source
+            .map_payload(&range)
+            .unwrap()
+            .expect("the table is mapped");
+        let rows = magnetar_runtime::RowTable::new(
+            mapped,
+            3,
+            32,
+            magnetar_runtime::RowTableDType::from_model(table.storage_dtype).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.read_rows(&[2, 0]).unwrap(),
+            [
+                magnetar_runtime::quantization::dequantize_iq4_nl(&stored[36..54]),
+                magnetar_runtime::quantization::dequantize_iq4_nl(&stored[0..18]),
+            ]
+            .concat()
+        );
+        // A tensor the loader reshapes is no mapping of its stored bytes.
+        let output = result
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == "lm_head")
+            .unwrap();
+        assert!(
+            result
+                .payload_source
+                .map_payload(
+                    &magnetar_runtime::production_model_ingestion::ProductionPayloadRange {
+                        identity: output.name.clone(),
+                        offset: output.offset_bytes.unwrap(),
+                        length: output.size_bytes.unwrap(),
+                        digest: None,
+                    }
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// `express-latent-attention-forms`: a `deepseek2` file declares

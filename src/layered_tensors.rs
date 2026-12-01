@@ -43,7 +43,8 @@ use crate::quant_blocks;
 use crate::weights::GgufPayloadSource;
 use magnetar_runtime::model::{ModelArchitectureConfig, ModelDType, ModelTensorMetadata};
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionPayloadRange,
 };
 use std::collections::BTreeMap;
 
@@ -703,6 +704,17 @@ fn derive_latent_attention(
 }
 
 impl ProductionArtifactPayloadSource for LayeredTensorSource {
+    fn map_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Option<std::sync::Arc<dyn MappedPayload>>, ProductionIngestionError> {
+        // A derived tensor is cut from stored ones: no mapping of it.
+        if self.derived.contains_key(&range.identity) {
+            return Ok(None);
+        }
+        self.inner.map_payload(range)
+    }
+
     fn read_payload(
         &self,
         range: &ProductionPayloadRange,
