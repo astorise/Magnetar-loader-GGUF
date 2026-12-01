@@ -27,6 +27,7 @@ mod derived_lm_head;
 mod layered_tensors;
 mod naming;
 mod quant_blocks;
+mod qwen4exp;
 mod rope_rows;
 mod tokenizer;
 mod weight_layout;

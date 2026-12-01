@@ -29,8 +29,14 @@ use std::collections::BTreeMap;
 /// layers' differing geometry ([`layer_layout`]); `deepseek2` attends through
 /// a compressed latent ([`latent_attention`]) and routes experts its own way
 /// ([`expert_layers_and_routing`]).
-pub const SUPPORTED_ARCHITECTURES: [&str; 5] =
-    ["qwen2", "llama", "qwen2moe", "gemma4", "deepseek2"];
+pub const SUPPORTED_ARCHITECTURES: [&str; 6] = [
+    "qwen2",
+    "llama",
+    "qwen2moe",
+    "gemma4",
+    "deepseek2",
+    "qwen4exp",
+];
 
 /// Whether llama.cpp's converter permuted `architecture`'s query and key
 /// projection rows for its interleaved-pair RoPE: it does for `llama`
@@ -42,7 +48,7 @@ pub fn rope_rows_interleaved(architecture: &str) -> bool {
     architecture == "llama"
 }
 
-fn malformed(reason: impl Into<String>) -> ProductionIngestionError {
+pub(crate) fn malformed(reason: impl Into<String>) -> ProductionIngestionError {
     ProductionIngestionError::MalformedMetadata {
         reason: reason.into(),
     }
@@ -62,7 +68,7 @@ fn string_value<'a>(
 /// `UINT32` for every count field this loader reads, but this is
 /// defensive against a future/alternate writer choosing the wider type
 /// for the same logical field.
-fn uint_value(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str) -> Option<u64> {
+pub(crate) fn uint_value(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str) -> Option<u64> {
     match metadata.get(key) {
         Some(GgufMetadataValue::UInt32(value)) => Some(u64::from(*value)),
         Some(GgufMetadataValue::UInt64(value)) => Some(*value),
@@ -70,7 +76,10 @@ fn uint_value(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str) -> Opti
     }
 }
 
-fn float_value(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str) -> Option<f64> {
+pub(crate) fn float_value(
+    metadata: &BTreeMap<String, GgufMetadataValue>,
+    key: &str,
+) -> Option<f64> {
     match metadata.get(key) {
         Some(GgufMetadataValue::Float32(value)) => Some(f64::from(*value)),
         Some(GgufMetadataValue::Float64(value)) => Some(*value),
@@ -98,7 +107,7 @@ fn uint_at(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str, index: usi
     }
 }
 
-fn required_uint(
+pub(crate) fn required_uint(
     metadata: &BTreeMap<String, GgufMetadataValue>,
     key: &str,
 ) -> Result<u64, ProductionIngestionError> {
@@ -422,8 +431,14 @@ pub fn normalize(
     let hidden_size = required_uint(metadata, &key("embedding_length"))?;
     // A layered file declares some values per layer: the architecture-wide
     // one is the first layer's (`layer_layout` gives every layer's).
-    let intermediate_size =
-        uint_or_first(metadata, &key("feed_forward_length")).ok_or_else(|| {
+    let intermediate_size = uint_or_first(metadata, &key("feed_forward_length"))
+        // `qwen4exp` has no dense MLP: its width is the experts'.
+        .or_else(|| {
+            (architecture == "qwen4exp")
+                .then(|| uint_value(metadata, &key("expert_feed_forward_length")))
+                .flatten()
+        })
+        .ok_or_else(|| {
             malformed(format!(
                 "GGUF metadata is missing required key '{}'",
                 key("feed_forward_length")
@@ -524,7 +539,7 @@ pub fn normalize(
         // activation: these GGUF architectures use SiLU, while Gemma 4
         // uses tanh-approximate GELU.
         hidden_activation: match architecture {
-            "llama" | "qwen2" | "qwen2moe" | "deepseek2" => Some("silu".to_string()),
+            "llama" | "qwen2" | "qwen2moe" | "deepseek2" | "qwen4exp" => Some("silu".to_string()),
             "gemma4" => Some("gelu_pytorch_tanh".to_string()),
             _ => None,
         },
@@ -541,6 +556,10 @@ pub fn normalize(
         // `layer_layout` and the `1.6.0` options: uniform layers, none.
         ..ModelArchitectureConfig::default()
     };
+    let mut architecture_config = architecture_config;
+    if architecture == crate::qwen4exp::ARCHITECTURE {
+        crate::qwen4exp::apply(metadata, &mut architecture_config)?;
+    }
     architecture_config.validate().map_err(|error| {
         malformed(format!(
             "GGUF metadata produced an inconsistent architecture config: {error}"
