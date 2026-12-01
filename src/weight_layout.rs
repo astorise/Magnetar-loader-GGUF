@@ -55,6 +55,8 @@ pub(crate) fn is_block_quantized(dtype: magnetar_runtime::model::ModelDType) -> 
             | ModelDType::Iq2S
             | ModelDType::Iq3Xxs
             | ModelDType::Iq3S
+            | ModelDType::Iq1M
+            | ModelDType::Q2
             | ModelDType::Q4K
             | ModelDType::Q5K
             | ModelDType::Q6K

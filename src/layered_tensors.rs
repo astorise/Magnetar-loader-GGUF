@@ -475,6 +475,8 @@ fn dequantize(raw: &[u8], dtype: ModelDType) -> Option<Vec<f32>> {
         ModelDType::Iq2S => q::dequantize_iq2_s(raw),
         ModelDType::Iq3Xxs => q::dequantize_iq3_xxs(raw),
         ModelDType::Iq3S => q::dequantize_iq3_s(raw),
+        ModelDType::Iq1M => q::dequantize_iq1_m(raw),
+        ModelDType::Q2 => q::dequantize_q2_0(raw),
         _ => return None,
     })
 }
@@ -803,5 +805,26 @@ impl ProductionArtifactPayloadSource for LayeredTensorSource {
             )));
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// A stacked expert tensor in `IQ1_M` or `Q2_0` is read row by row with
+    /// the Runtime's decoders: whole blocks in, `f32` values out.
+    #[test]
+    fn iq1_m_and_q2_0_dequantize_to_whole_blocks() {
+        assert_eq!(
+            dequantize(&[0; 2 * 56], ModelDType::Iq1M).unwrap().len(),
+            512
+        );
+        assert_eq!(dequantize(&[0; 3 * 18], ModelDType::Q2).unwrap().len(), 192);
+        // One Q2_0 block: scale 1.0, codes 0, 1, 2, 3 repeated.
+        let mut block = vec![0x00, 0x3c];
+        block.extend([0b11_10_01_00; 16]);
+        let values = dequantize(&block, ModelDType::Q2).unwrap();
+        assert_eq!(&values[..8], &[-1.0, 0.0, 1.0, 2.0, -1.0, 0.0, 1.0, 2.0]);
     }
 }
