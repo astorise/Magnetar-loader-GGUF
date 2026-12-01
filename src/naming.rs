@@ -149,6 +149,9 @@ pub fn normalize_tensor_name_for(
     raw: &str,
     architecture: &str,
 ) -> Result<String, ProductionIngestionError> {
+    if architecture == "qwen4exp" {
+        return normalize_qwen4exp_tensor_name(raw);
+    }
     if architecture != "gemma4" {
         return normalize_tensor_name(raw);
     }
@@ -234,6 +237,109 @@ pub fn normalize_tensor_name_for(
                     "tensor '{raw}' names an unrecognized gemma4 per-layer field '{other}'"
                 ),
             });
+        }
+    };
+    Ok(format!("layers.{layer_index}.{canonical_suffix}"))
+}
+
+/// The n-gram embedding table's name before the loader knows which layer it
+/// belongs to: llama.cpp stores it once, outside the blocks
+/// (`per_layer_token_embd`), where the Runtime keeps one per n-gram layer.
+pub const QWEN4EXP_NGRAM_TABLE: &str = "ngram_table";
+
+/// The canonical name of a `qwen4exp` (Qwen3.8-Flash-Next) GGUF tensor, in
+/// the names `loaders/huggingface` gives the same weights: the residual
+/// streams' mixers (`hc_*`), the gated-delta layers' `ssm_*` tensors, the
+/// gated, indexed full attention, the n-gram embedding's `ple_*` tensors and
+/// the routed experts with their shared expert. `ssm_a` (no `.weight`) and
+/// `ssm_dt.bias` are the two tensors whose names do not end in `.weight`;
+/// `ssm_a` is `-exp(a_log)` and the loader converts its values.
+pub fn normalize_qwen4exp_tensor_name(raw: &str) -> Result<String, ProductionIngestionError> {
+    let unrecognized = |what: &str| ProductionIngestionError::MalformedMetadata {
+        reason: format!("tensor '{raw}' {what}"),
+    };
+    // `ssm_a` has no suffix and `ssm_dt` is a `.bias`: the two tensors of the
+    // file that are not `.weight`s, each valid under its own spelling only.
+    let name = match (raw.strip_suffix(".weight"), raw.strip_suffix(".bias")) {
+        (Some(name), _) if !name.ends_with(".ssm_dt") && !name.ends_with(".ssm_a") => name,
+        (_, Some(name)) if name.ends_with(".ssm_dt") => name,
+        (None, None) if raw.ends_with(".ssm_a") => raw,
+        _ => {
+            return Err(unrecognized(
+                "does not end in '.weight' (or is not 'ssm_dt.bias' or 'ssm_a')",
+            ));
+        }
+    };
+    match name {
+        "token_embd" => return Ok("token_embedding".into()),
+        "output" => return Ok("lm_head".into()),
+        "output_hc_norm" => return Ok("final_hyper.norm".into()),
+        "output_hc_down" => return Ok("final_hyper.down".into()),
+        "output_hc_up" => return Ok("final_hyper.up".into()),
+        "per_layer_token_embd" => return Ok(QWEN4EXP_NGRAM_TABLE.into()),
+        _ => {}
+    }
+    let Some((layer_index, rest)) = name
+        .strip_prefix("blk.")
+        .and_then(|layer| layer.split_once('.'))
+        .filter(|(index, _)| index.parse::<u64>().is_ok())
+    else {
+        return Err(unrecognized(
+            "does not match any recognized qwen4exp tensor name",
+        ));
+    };
+    let canonical_suffix = match rest {
+        // The residual streams' mixers around each block.
+        "hc_attn_norm" => "attn_hyper.norm",
+        "hc_attn_down" => "attn_hyper.down",
+        "hc_attn_up" => "attn_hyper.up",
+        "hc_attn_inject" => "attn_hyper.inject",
+        "hc_ffn_norm" => "mlp_hyper.norm",
+        "hc_ffn_down" => "mlp_hyper.down",
+        "hc_ffn_up" => "mlp_hyper.up",
+        "hc_ffn_inject" => "mlp_hyper.inject",
+        // Gated-delta layers.
+        "attn_qkv" => "linear_attn.in_qkv",
+        "attn_gate" => "linear_attn.in_z",
+        "ssm_alpha" => "linear_attn.in_a",
+        "ssm_beta" => "linear_attn.in_b",
+        "ssm_conv1d" => "linear_attn.conv1d",
+        "ssm_a" => "linear_attn.a_log",
+        "ssm_dt" => "linear_attn.dt_bias",
+        "ssm_norm" => "linear_attn.norm",
+        "ssm_out" => "linear_attn.out",
+        // Full attention: the fused query-and-gate projection, and the
+        // indexer that selects the tokens it reads.
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "indexer.q_proj" => "self_attn.index_q_proj",
+        "indexer.k_proj" => "self_attn.index_k_proj",
+        "indexer.q_norm" => "self_attn.index_q_norm",
+        "indexer.k_norm" => "self_attn.index_k_norm",
+        // The routed experts and the shared expert with its gate.
+        "ffn_gate_inp" => "moe.router_proj",
+        "ffn_gate_exps" => "moe.experts_gate_proj",
+        "ffn_up_exps" => "moe.experts_up_proj",
+        "ffn_down_exps" => "moe.experts_down_proj",
+        "ffn_gate_shexp" => "moe.shared_gate_proj",
+        "ffn_up_shexp" => "moe.shared_up_proj",
+        "ffn_down_shexp" => "moe.shared_down_proj",
+        "ffn_gate_inp_shexp" => "moe.shared_expert_gate",
+        // The n-gram embedding's layer.
+        "ple_key" => "ple.key",
+        "ple_value" => "ple.value",
+        "ple_conv1d" => "ple.conv1d",
+        "ple_norm_key" => "ple.norm_key",
+        "ple_norm_query" => "ple.norm_query",
+        "ple_norm_conv" => "ple.norm_conv",
+        other => {
+            return Err(unrecognized(&format!(
+                "names an unrecognized qwen4exp per-layer field '{other}'"
+            )));
         }
     };
     Ok(format!("layers.{layer_index}.{canonical_suffix}"))
@@ -487,5 +593,106 @@ mod gemma4_tests {
             normalize_tensor_name_for("blk.5.attn_q.scale", "gemma4"),
             Err(ProductionIngestionError::MalformedMetadata { .. })
         ));
+    }
+
+    /// Every kind of tensor of the ISTA-DASLab Qwen3.8-Flash-Next export
+    /// (read from its headers, blocks 0, 1 and 3) takes the name
+    /// `loaders/huggingface` gives the same weight.
+    #[test]
+    fn qwen4exp_names_match_the_hugging_face_loaders() {
+        for (raw, canonical) in [
+            ("token_embd.weight", "token_embedding"),
+            ("output.weight", "lm_head"),
+            ("output_hc_down.weight", "final_hyper.down"),
+            ("output_hc_up.weight", "final_hyper.up"),
+            ("output_hc_norm.weight", "final_hyper.norm"),
+            ("per_layer_token_embd.weight", QWEN4EXP_NGRAM_TABLE),
+            ("blk.0.attn_gate.weight", "layers.0.linear_attn.in_z"),
+            ("blk.0.attn_qkv.weight", "layers.0.linear_attn.in_qkv"),
+            ("blk.0.ssm_alpha.weight", "layers.0.linear_attn.in_a"),
+            ("blk.0.ssm_beta.weight", "layers.0.linear_attn.in_b"),
+            ("blk.0.ssm_conv1d.weight", "layers.0.linear_attn.conv1d"),
+            ("blk.0.ssm_a", "layers.0.linear_attn.a_log"),
+            ("blk.0.ssm_dt.bias", "layers.0.linear_attn.dt_bias"),
+            ("blk.0.ssm_norm.weight", "layers.0.linear_attn.norm"),
+            ("blk.0.ssm_out.weight", "layers.0.linear_attn.out"),
+            ("blk.0.hc_attn_down.weight", "layers.0.attn_hyper.down"),
+            ("blk.0.hc_attn_up.weight", "layers.0.attn_hyper.up"),
+            ("blk.0.hc_attn_inject.weight", "layers.0.attn_hyper.inject"),
+            ("blk.0.hc_attn_norm.weight", "layers.0.attn_hyper.norm"),
+            ("blk.0.hc_ffn_down.weight", "layers.0.mlp_hyper.down"),
+            ("blk.0.hc_ffn_up.weight", "layers.0.mlp_hyper.up"),
+            ("blk.0.hc_ffn_inject.weight", "layers.0.mlp_hyper.inject"),
+            ("blk.0.hc_ffn_norm.weight", "layers.0.mlp_hyper.norm"),
+            ("blk.0.ffn_gate_inp.weight", "layers.0.moe.router_proj"),
+            (
+                "blk.0.ffn_gate_exps.weight",
+                "layers.0.moe.experts_gate_proj",
+            ),
+            ("blk.0.ffn_up_exps.weight", "layers.0.moe.experts_up_proj"),
+            (
+                "blk.0.ffn_down_exps.weight",
+                "layers.0.moe.experts_down_proj",
+            ),
+            (
+                "blk.0.ffn_gate_shexp.weight",
+                "layers.0.moe.shared_gate_proj",
+            ),
+            ("blk.0.ffn_up_shexp.weight", "layers.0.moe.shared_up_proj"),
+            (
+                "blk.0.ffn_down_shexp.weight",
+                "layers.0.moe.shared_down_proj",
+            ),
+            (
+                "blk.0.ffn_gate_inp_shexp.weight",
+                "layers.0.moe.shared_expert_gate",
+            ),
+            ("blk.1.ple_key.weight", "layers.1.ple.key"),
+            ("blk.1.ple_value.weight", "layers.1.ple.value"),
+            ("blk.1.ple_conv1d.weight", "layers.1.ple.conv1d"),
+            ("blk.1.ple_norm_key.weight", "layers.1.ple.norm_key"),
+            ("blk.1.ple_norm_query.weight", "layers.1.ple.norm_query"),
+            ("blk.1.ple_norm_conv.weight", "layers.1.ple.norm_conv"),
+            ("blk.3.attn_q.weight", "layers.3.self_attn.q_proj"),
+            ("blk.3.attn_k.weight", "layers.3.self_attn.k_proj"),
+            ("blk.3.attn_v.weight", "layers.3.self_attn.v_proj"),
+            ("blk.3.attn_output.weight", "layers.3.self_attn.o_proj"),
+            ("blk.3.attn_q_norm.weight", "layers.3.self_attn.q_norm"),
+            ("blk.3.attn_k_norm.weight", "layers.3.self_attn.k_norm"),
+            (
+                "blk.3.indexer.q_proj.weight",
+                "layers.3.self_attn.index_q_proj",
+            ),
+            (
+                "blk.3.indexer.k_proj.weight",
+                "layers.3.self_attn.index_k_proj",
+            ),
+            (
+                "blk.3.indexer.q_norm.weight",
+                "layers.3.self_attn.index_q_norm",
+            ),
+            (
+                "blk.3.indexer.k_norm.weight",
+                "layers.3.self_attn.index_k_norm",
+            ),
+        ] {
+            assert_eq!(
+                normalize_tensor_name_for(raw, "qwen4exp").unwrap(),
+                canonical,
+                "{raw}"
+            );
+        }
+        for refused in [
+            "blk.0.ssm_dt.weight",
+            "blk.0.attn_q.bias",
+            "blk.0.unknown.weight",
+            "rope_freqs.weight",
+            "blk.x.attn_q.weight",
+        ] {
+            assert!(
+                normalize_tensor_name_for(refused, "qwen4exp").is_err(),
+                "{refused}"
+            );
+        }
     }
 }
