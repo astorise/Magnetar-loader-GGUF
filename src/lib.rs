@@ -25,6 +25,7 @@
 mod config;
 mod derived_lm_head;
 mod layered_tensors;
+mod mapping;
 mod naming;
 mod quant_blocks;
 mod qwen4exp;
@@ -1698,6 +1699,20 @@ mod tests {
                 ggml_type: 0,
                 data: f32_data(&[1.5; 16]),
             },
+            // The n-gram table, outside the blocks: three rows of 32 values
+            // in `IQ4_NL` (an `f16` scale of 0.5 and indices counting up).
+            TestTensor {
+                name: "per_layer_token_embd.weight",
+                dimensions: vec![32, 3],
+                ggml_type: 20,
+                data: (0..3_u8)
+                    .flat_map(|row| {
+                        [0x00, 0x38]
+                            .into_iter()
+                            .chain((0..16_u8).map(move |i| i.wrapping_mul(17).wrapping_add(row)))
+                    })
+                    .collect(),
+            },
         ];
         let result = ingest_bytes(build_gguf(&kv, &tensors, 32));
         let config = result.manifest.architecture_config.as_ref().unwrap();
@@ -1724,6 +1739,64 @@ mod tests {
             [0.25, -0.5, 0.0, 1.0]
         );
         assert_eq!(read_f32(&result, "final_hyper.norm").1, [0.5; 16]);
+
+        // The table took its layer's name, and is read by row through the
+        // whole stack of sources, never whole.
+        let table = result
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == "layers.1.ple.table")
+            .expect("the n-gram table is the table of layer 1");
+        assert_eq!(table.shape, [3, 32]);
+        let range = magnetar_runtime::production_model_ingestion::ProductionPayloadRange {
+            identity: table.name.clone(),
+            offset: table.offset_bytes.unwrap(),
+            length: table.size_bytes.unwrap(),
+            digest: table.digest.clone(),
+        };
+        let stored = result.payload_source.read_payload(&range).unwrap();
+        let mapped = result
+            .payload_source
+            .map_payload(&range)
+            .unwrap()
+            .expect("the table is mapped");
+        let rows = magnetar_runtime::RowTable::new(
+            mapped,
+            3,
+            32,
+            magnetar_runtime::RowTableDType::from_model(table.storage_dtype).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.read_rows(&[2, 0]).unwrap(),
+            [
+                magnetar_runtime::quantization::dequantize_iq4_nl(&stored[36..54]),
+                magnetar_runtime::quantization::dequantize_iq4_nl(&stored[0..18]),
+            ]
+            .concat()
+        );
+        // A tensor the loader reshapes is no mapping of its stored bytes.
+        let output = result
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == "lm_head")
+            .unwrap();
+        assert!(
+            result
+                .payload_source
+                .map_payload(
+                    &magnetar_runtime::production_model_ingestion::ProductionPayloadRange {
+                        identity: output.name.clone(),
+                        offset: output.offset_bytes.unwrap(),
+                        length: output.size_bytes.unwrap(),
+                        digest: None,
+                    }
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// `express-latent-attention-forms`: a `deepseek2` file declares

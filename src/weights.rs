@@ -19,10 +19,11 @@
 use crate::quant_blocks;
 use magnetar_runtime::model::ModelTensorMetadata;
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionModelSource,
-    ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionModelSource, ProductionPayloadRange,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
@@ -118,9 +119,50 @@ impl ProductionArtifactPayloadSource for GgufPayloadSource {
         }
         Ok(raw)
     }
+
+    fn map_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Option<Arc<dyn MappedPayload>>, ProductionIngestionError> {
+        let location = self.locations.get(&range.identity).ok_or_else(|| {
+            ProductionIngestionError::PayloadOutOfBounds {
+                identity: range.identity.clone(),
+            }
+        })?;
+        if range.offset != location.file_offset || range.length != location.file_length {
+            return Err(ProductionIngestionError::PayloadOutOfBounds {
+                identity: range.identity.clone(),
+            });
+        }
+        let mapping = self.map_tensor(&range.identity)?;
+        if let Some(expected) = &range.digest {
+            crate::mapping::verify_digest(&mapping, expected, &range.identity)?;
+        }
+        Ok(Some(Arc::new(mapping)))
+    }
 }
 
 impl GgufPayloadSource {
+    /// Tensor `identity`'s stored bytes, mapped read-only from its own file.
+    fn map_tensor(
+        &self,
+        identity: &str,
+    ) -> Result<crate::mapping::FileMapping, ProductionIngestionError> {
+        let location = self.locations.get(identity).ok_or_else(|| {
+            ProductionIngestionError::PayloadOutOfBounds {
+                identity: identity.to_string(),
+            }
+        })?;
+        let file = &self.files[location.file];
+        let start = file
+            .tensor_data_start
+            .checked_add(location.file_offset)
+            .ok_or_else(|| ProductionIngestionError::PayloadOutOfBounds {
+                identity: identity.to_string(),
+            })?;
+        crate::mapping::FileMapping::open(&file.path, start, location.file_length, identity)
+    }
+
     /// The bundle's files in shard order.
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
         self.files.iter().map(|file| file.path.clone()).collect()
@@ -710,6 +752,49 @@ mod tests {
             );
             assert!(metadata.contains_key("general.name"));
         }
+    }
+
+    /// A tensor is mapped read-only from its own file (the second of a split
+    /// set here), whole and checked against its declared digest.
+    #[test]
+    fn a_tensor_is_mapped_from_its_own_file() {
+        let first = shard(0, 2, 2, &[f32_tensor("output_norm.weight", &[1.0, 2.0])]);
+        let second = shard(
+            1,
+            2,
+            2,
+            &[f32_tensor("blk.0.attn_norm.weight", &[3.0, 4.0, 5.0])],
+        );
+        let (_dir, source) =
+            bundle(&[("model.gguf", first), ("model-00002-of-00002.gguf", second)]);
+        let (tensors, payload, _) = discover_and_parse_weights(&source).unwrap();
+        let tensor = tensors
+            .iter()
+            .find(|tensor| tensor.name == "layers.0.input_norm")
+            .unwrap();
+        let range = |digest| ProductionPayloadRange {
+            identity: tensor.name.clone(),
+            offset: tensor.offset_bytes.unwrap(),
+            length: tensor.size_bytes.unwrap(),
+            digest,
+        };
+        let mapped = payload.map_payload(&range(None)).unwrap().unwrap();
+        assert_eq!(mapped.len(), 12);
+        let mut bytes = [0u8; 8];
+        mapped.read_at(4, &mut bytes).unwrap();
+        assert_eq!(bytes, [4.0_f32, 5.0].map(f32::to_le_bytes).concat()[..]);
+        assert!(mapped.read_at(8, &mut bytes).is_err(), "past the tensor");
+        mapped.prefetch(&[(0, 12), (100, 4)]);
+        // A digest of the stored bytes is checked; another is refused.
+        let stored = payload.read_payload(&range(None)).unwrap();
+        let digest = magnetar_runtime::model::ModelDigest::sha256(&stored);
+        assert!(payload.map_payload(&range(Some(digest))).is_ok());
+        let wrong = magnetar_runtime::model::ModelDigest::sha256(b"other");
+        assert!(payload.map_payload(&range(Some(wrong))).is_err());
+        // A range that is not the tensor's is refused.
+        let mut shifted = range(None);
+        shifted.offset += 4;
+        assert!(payload.map_payload(&shifted).is_err());
     }
 
     #[test]
