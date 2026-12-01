@@ -23,13 +23,15 @@ use std::collections::BTreeMap;
 pub const ARCHITECTURE: &str = "qwen4exp";
 
 /// The first head's prime vocabulary starts above this when the file does
-/// not say (`ngram_vocab_size_base`); the head vocabularies the file lists
-/// are checked against it.
+/// not say (`ple.vocab_size_base`, `ngram_vocab_size_base` upstream); the
+/// head vocabularies the file lists are checked against it. The ISTA-DASLab
+/// export has no such key, and a test file with a small table has.
 const NGRAM_VOCABULARY_BASE: u64 = 20_000_000;
-/// The combined n-gram vocabulary is padded to a multiple of this
-/// (`make_ngram_vocab_size_divisible_by`).
+/// The combined n-gram vocabulary is padded to a multiple of this unless the
+/// file says (`ple.vocab_size_divisor`, `make_ngram_vocab_size_divisible_by`).
 const NGRAM_VOCABULARY_MULTIPLE: u32 = 128;
-/// The seed of the n-gram hash multipliers the export was made with.
+/// The seed of the n-gram hash multipliers the export was made with unless
+/// the file says (`ple.seed`).
 const NGRAM_SEED: u64 = 1234;
 
 type Metadata = BTreeMap<String, GgufMetadataValue>;
@@ -224,9 +226,13 @@ fn ngram_embeddings(
         conv_kernel: narrow(required("ple.conv_kernel")?, "ple.conv_kernel")?,
         ngram_size,
         heads_per_ngram,
-        vocabulary_base: NGRAM_VOCABULARY_BASE,
-        vocabulary_multiple: NGRAM_VOCABULARY_MULTIPLE,
-        seed: NGRAM_SEED,
+        vocabulary_base: uint_value(metadata, &key("ple.vocab_size_base"))
+            .unwrap_or(NGRAM_VOCABULARY_BASE),
+        vocabulary_multiple: match uint_value(metadata, &key("ple.vocab_size_divisor")) {
+            Some(multiple) => narrow(multiple, "ple.vocab_size_divisor")?,
+            None => NGRAM_VOCABULARY_MULTIPLE,
+        },
+        seed: uint_value(metadata, &key("ple.seed")).unwrap_or(NGRAM_SEED),
         eos_token,
     };
 
@@ -468,6 +474,39 @@ mod tests {
         }
         // Another vocabulary makes another multiplier.
         assert!(normalize(&real_metadata(), 248_321).is_err());
+    }
+
+    /// The three n-gram keys the real export lacks (a test file with a small
+    /// table sets them) are read, and the hash arrays are checked against
+    /// them.
+    #[test]
+    fn the_ngram_base_divisor_and_seed_come_from_the_file_when_it_has_them() {
+        let mut metadata = real_metadata();
+        let config = normalize(&metadata, 248_320).unwrap();
+        let ngram = config.decoder_extensions.ngram_embeddings.unwrap();
+        assert_eq!(
+            (ngram.vocabulary_base, ngram.vocabulary_multiple, ngram.seed),
+            (20_000_000, 128, 1234)
+        );
+        metadata.insert("qwen4exp.ple.seed".into(), UInt32(99));
+        // The arrays the file carries were made with seed 1234.
+        let error = normalize(&metadata, 248_320).unwrap_err().to_string();
+        assert!(error.contains("ple.layer_multipliers"), "{error}");
+        for name in [
+            "ple.layer_multipliers",
+            "ple.head_offsets",
+            "ple.head_vocab_sizes",
+        ] {
+            metadata.remove(&format!("qwen4exp.{name}"));
+        }
+        metadata.insert("qwen4exp.ple.vocab_size_base".into(), UInt32(40));
+        metadata.insert("qwen4exp.ple.vocab_size_divisor".into(), UInt32(8));
+        let config = normalize(&metadata, 248_320).unwrap();
+        let ngram = config.decoder_extensions.ngram_embeddings.unwrap();
+        assert_eq!(
+            (ngram.vocabulary_base, ngram.vocabulary_multiple, ngram.seed),
+            (40, 8, 99)
+        );
     }
 
     #[test]
