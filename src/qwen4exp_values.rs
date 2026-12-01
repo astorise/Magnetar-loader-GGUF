@@ -199,9 +199,9 @@ impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
                 ),
             });
         }
-        for chunk in bytes.chunks_exact_mut(4) {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            chunk.copy_from_slice(&conversion.apply(value, &range.identity)?.to_le_bytes());
+        for chunk in bytes.as_chunks_mut::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            *chunk = conversion.apply(value, &range.identity)?.to_le_bytes();
         }
         Ok(bytes)
     }
@@ -251,8 +251,10 @@ mod tests {
 
     fn values(bytes: &[u8]) -> Vec<f32> {
         bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect()
     }
 
@@ -260,13 +262,10 @@ mod tests {
     /// zero-centered norm but the gated-delta layers' own.
     #[test]
     fn the_converted_tensors_are_the_decay_and_the_zero_centered_norms() {
-        for name in ["layers.4.linear_attn.a_log"] {
-            assert_eq!(
-                conversion_of(name),
-                Some(Conversion::LogOfNegated),
-                "{name}"
-            );
-        }
+        assert_eq!(
+            conversion_of("layers.4.linear_attn.a_log"),
+            Some(Conversion::LogOfNegated)
+        );
         for name in [
             "final_hyper.norm",
             "layers.0.attn_hyper.norm",
