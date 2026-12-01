@@ -74,7 +74,7 @@ pub fn apply(
         return Err(malformed("GGUF metadata's full_attention_interval is zero"));
     }
     let linear: Vec<bool> = (0..layers)
-        .map(|layer| (layer as u64 + 1) % interval != 0)
+        .map(|layer| !(layer as u64 + 1).is_multiple_of(interval))
         .collect();
     let ratios = array(metadata, &key("attention.compress_ratios")).ok_or_else(|| {
         malformed("GGUF metadata is missing 'qwen4exp.attention.compress_ratios'")
