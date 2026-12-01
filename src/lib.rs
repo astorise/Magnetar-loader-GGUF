@@ -103,11 +103,7 @@ fn sanitize_model_name(raw: &str) -> String {
 pub fn load_gguf_chat_template(
     source: &ProductionModelSource,
 ) -> Result<Option<String>, ProductionIngestionError> {
-    let path = source.resolve(GGUF_FILE_NAME).map_err(|_| {
-        ProductionIngestionError::RequiredPartMissing {
-            part: GGUF_FILE_NAME.to_string(),
-        }
-    })?;
+    let (path, _) = weights::primary_file(source)?;
     let artifact = weights::parse_header(&path)?;
     Ok(match artifact.metadata.get("tokenizer.chat_template") {
         Some(GgufMetadataValue::String(template)) => Some(template.clone()),
@@ -129,11 +125,7 @@ pub fn load_gguf_tokenizer(
     artifact_id: impl Into<String>,
     expected_vocab_size: Option<u64>,
 ) -> Result<GgufTokenizer, ProductionIngestionError> {
-    let path = source.resolve(GGUF_FILE_NAME).map_err(|_| {
-        ProductionIngestionError::RequiredPartMissing {
-            part: GGUF_FILE_NAME.to_string(),
-        }
-    })?;
+    let (path, _) = weights::primary_file(source)?;
     let artifact = weights::parse_header(&path)?;
     GgufTokenizer::from_gguf_metadata(&artifact.metadata, artifact_id, expected_vocab_size)
 }
@@ -148,6 +140,7 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
         source: &ProductionModelSource,
     ) -> Result<ProductionIngestionResult, ProductionIngestionError> {
         let (mut tensors, payload_source, metadata) = weights::discover_and_parse_weights(source)?;
+        let file_paths = payload_source.paths();
         if tensors.is_empty() {
             return Err(ProductionIngestionError::MalformedMetadata {
                 reason: "no tensors were discovered in this GGUF file".into(),
@@ -300,13 +293,28 @@ impl ProductionModelArtifactIngestor for GgufIngestor {
         // itself, honestly representing "this manifest is anchored to
         // this exact file's real bytes" without fabricating a fake
         // separate digest for a part boundary GGUF does not have.
-        let file_path = source.resolve(GGUF_FILE_NAME)?;
-        let file_length = fs::metadata(&file_path)
-            .map_err(|error| ProductionIngestionError::RequiredPartMissing {
-                part: format!("{GGUF_FILE_NAME} ({error})"),
-            })?
-            .len();
-        let file_digest = weights::file_digest(&file_path)?;
+        // A split set is anchored by every file's digest, in order.
+        let mut file_length = 0_u64;
+        let mut file_digests = Vec::new();
+        for file_path in &file_paths {
+            file_length += fs::metadata(file_path)
+                .map_err(|error| ProductionIngestionError::RequiredPartMissing {
+                    part: format!("{} ({error})", file_path.display()),
+                })?
+                .len();
+            file_digests.push(weights::file_digest(file_path)?);
+        }
+        let file_digest = match &file_digests[..] {
+            [only] => only.clone(),
+            several => ModelDigest::sha256(
+                several
+                    .iter()
+                    .map(|digest| format!("{}:{}", digest.algorithm, digest.value))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .as_bytes(),
+            ),
+        };
 
         let mut parts = BTreeMap::new();
         parts.insert(

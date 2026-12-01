@@ -1,9 +1,12 @@
 //! Real GGUF tensor discovery and bounded payload access
 //! (`magnetar-format-gguf`'s parser composed, not reimplemented -- mirrors
 //! `loaders/huggingface::weights`'s own discipline for Safetensors).
-//! GGUF stores every tensor's raw bytes in the *same single file*, unlike
-//! Hugging Face's separate/sharded Safetensors files, so there is no
-//! shard discovery step here -- only one file to resolve and parse.
+//! GGUF stores every tensor's raw bytes in the file that declares it. A
+//! bundle is `model.gguf` alone, or a llama.cpp split set (`split.no` of
+//! `split.count`, `<name>-00001-of-0000N.gguf`...): the first file carries the
+//! metadata and the shards' tensors join its inventory, each read from its
+//! own file (the Qwen3.8-Flash-Next export keeps its 28.8 GB n-gram table in
+//! the second).
 //!
 //! A block-quantized tensor (`Q8_0`/`Q4_K`/`Q5_K`) keeps its storage dtype
 //! and original bytes (`execute-direct-quantized-weights`): Model Loading
@@ -35,8 +38,18 @@ const GGUF_FILE_NAME: &str = "model.gguf";
 /// `execute-direct-quantized-weights`).
 #[derive(Debug)]
 struct TensorLocation {
+    /// Which file of the bundle holds it (`GgufPayloadSource::files`).
+    file: usize,
     file_offset: u64,
     file_length: u64,
+}
+
+/// One file of the bundle: the file itself, or one shard of a split set
+/// (`split.no` of `split.count`), with its own tensor data section.
+#[derive(Debug)]
+struct GgufFile {
+    path: PathBuf,
+    tensor_data_start: u64,
 }
 
 /// Bounded, on-demand [`ProductionArtifactPayloadSource`] for a GGUF file:
@@ -47,8 +60,7 @@ struct TensorLocation {
 /// `loaders/huggingface::SafetensorsPayloadSource`'s identical discipline.
 #[derive(Debug)]
 pub struct GgufPayloadSource {
-    path: PathBuf,
-    tensor_data_start: u64,
+    files: Vec<GgufFile>,
     locations: BTreeMap<String, TensorLocation>,
 }
 
@@ -67,12 +79,13 @@ impl ProductionArtifactPayloadSource for GgufPayloadSource {
                 identity: range.identity.clone(),
             });
         }
-        let mut file = fs::File::open(&self.path).map_err(|error| {
+        let source_file = &self.files[location.file];
+        let mut file = fs::File::open(&source_file.path).map_err(|error| {
             ProductionIngestionError::PayloadUnavailable {
                 identity: format!("{}: {error}", range.identity),
             }
         })?;
-        let start = self
+        let start = source_file
             .tensor_data_start
             .checked_add(location.file_offset)
             .ok_or_else(|| ProductionIngestionError::PayloadOutOfBounds {
@@ -108,6 +121,11 @@ impl ProductionArtifactPayloadSource for GgufPayloadSource {
 }
 
 impl GgufPayloadSource {
+    /// The bundle's files in shard order.
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|file| file.path.clone()).collect()
+    }
+
     /// The stored byte length of tensor `identity`.
     pub(crate) fn tensor_length(&self, identity: &str) -> Result<u64, ProductionIngestionError> {
         self.locations
@@ -141,7 +159,8 @@ impl GgufPayloadSource {
         if end.is_some_and(|end| end > location.file_length) || (rows > 0 && end.is_none()) {
             return Err(out_of_bounds());
         }
-        let start = self
+        let source_file = &self.files[location.file];
+        let start = source_file
             .tensor_data_start
             .checked_add(location.file_offset)
             .and_then(|start| start.checked_add(offset))
@@ -158,7 +177,7 @@ impl GgufPayloadSource {
         if width == 0 {
             return Ok(buffer);
         }
-        let mut file = fs::File::open(&self.path).map_err(unavailable)?;
+        let mut file = fs::File::open(&source_file.path).map_err(unavailable)?;
         for (row, slice) in buffer.chunks_exact_mut(width).enumerate() {
             file.seek(SeekFrom::Start(start + row as u64 * stride))
                 .map_err(unavailable)?;
@@ -186,7 +205,8 @@ impl GgufPayloadSource {
         {
             return Err(out_of_bounds());
         }
-        let start = self
+        let source_file = &self.files[location.file];
+        let start = source_file
             .tensor_data_start
             .checked_add(location.file_offset)
             .and_then(|start| start.checked_add(offset))
@@ -194,7 +214,7 @@ impl GgufPayloadSource {
         let unavailable = |error: std::io::Error| ProductionIngestionError::PayloadUnavailable {
             identity: format!("{identity}: {error}"),
         };
-        let mut file = fs::File::open(&self.path).map_err(unavailable)?;
+        let mut file = fs::File::open(&source_file.path).map_err(unavailable)?;
         file.seek(SeekFrom::Start(start)).map_err(unavailable)?;
         let mut buffer = vec![0u8; usize::try_from(length).map_err(|_| out_of_bounds())?];
         file.read_exact(&mut buffer).map_err(unavailable)?;
@@ -285,24 +305,140 @@ pub(crate) fn file_digest(
     })
 }
 
-/// Discovers and parses this bundle's single `model.gguf` file.
+/// The file a bundle's metadata is read from and the stem its siblings are
+/// named by: `model.gguf` (stem `model`), or else the first shard of a
+/// llama.cpp split set in the bundle's directory, `<stem>-00001-of-0000N.gguf`
+/// (the one set the directory holds).
+pub(crate) fn primary_file(
+    source: &ProductionModelSource,
+) -> Result<(PathBuf, String), ProductionIngestionError> {
+    if let Ok(path) = source.resolve(GGUF_FILE_NAME) {
+        return Ok((path, "model".to_string()));
+    }
+    let missing = |reason: String| ProductionIngestionError::RequiredPartMissing { part: reason };
+    let entries = fs::read_dir(source.root()).map_err(|error| {
+        missing(format!(
+            "{GGUF_FILE_NAME}, or a split set's first shard ({error})"
+        ))
+    })?;
+    let mut firsts = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = name
+            .strip_suffix(".gguf")
+            .and_then(|name| name.split_once("-00001-of-"))
+            .filter(|(_, count)| count.len() == 5 && count.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(stem, _)| stem.to_string())
+        {
+            firsts.push((name, stem));
+        }
+    }
+    firsts.sort();
+    match &firsts[..] {
+        [(name, stem)] => Ok((source.resolve(name)?, stem.clone())),
+        [] => Err(missing(format!(
+            "{GGUF_FILE_NAME}, or the first shard of a split set (<name>-00001-of-0000N.gguf)"
+        ))),
+        several => Err(ProductionIngestionError::MalformedMetadata {
+            reason: format!(
+                "the bundle holds {} split sets ({:?}) and no {GGUF_FILE_NAME} to choose one",
+                several.len(),
+                several.iter().map(|(name, _)| name).collect::<Vec<_>>()
+            ),
+        }),
+    }
+}
+
+/// The unsigned value of a metadata key whatever width the writer chose
+/// (llama.cpp writes the split keys as `u16`).
+fn metadata_uint(
+    metadata: &BTreeMap<String, magnetar_format_gguf::GgufMetadataValue>,
+    key: &str,
+) -> Option<u64> {
+    use magnetar_format_gguf::GgufMetadataValue as Value;
+    match metadata.get(key)? {
+        Value::UInt8(value) => Some(u64::from(*value)),
+        Value::UInt16(value) => Some(u64::from(*value)),
+        Value::UInt32(value) => Some(u64::from(*value)),
+        Value::UInt64(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Discovers and parses this bundle's `model.gguf`, or its split set: the
+/// shards' tensors join one inventory, each read from its own file.
 pub fn discover_and_parse_weights(
     source: &ProductionModelSource,
 ) -> Result<DiscoveredGgufWeights, ProductionIngestionError> {
-    let path = source.resolve(GGUF_FILE_NAME).map_err(|_| {
-        ProductionIngestionError::RequiredPartMissing {
-            part: GGUF_FILE_NAME.to_string(),
-        }
-    })?;
+    let (path, stem) = primary_file(source)?;
     let artifact = parse_header(&path)?;
+    let malformed = |reason: String| ProductionIngestionError::MalformedMetadata { reason };
+    let count = metadata_uint(&artifact.metadata, "split.count").unwrap_or(1);
+    if count == 0 || count > 4096 {
+        return Err(malformed(format!(
+            "split.count {count} is not a file count"
+        )));
+    }
+    if count > 1 && metadata_uint(&artifact.metadata, "split.no") != Some(0) {
+        return Err(malformed(format!(
+            "{} declares split.no {:?}, not the first of {count} files",
+            path.display(),
+            metadata_uint(&artifact.metadata, "split.no")
+        )));
+    }
+    let mut files = vec![GgufFile {
+        path,
+        tensor_data_start: artifact.tensor_data_start,
+    }];
+    // `(file, tensor)` over the whole set, the first file's first.
+    let mut declared: Vec<(usize, magnetar_runtime::model::ModelTensorMetadata)> = artifact
+        .tensors
+        .into_iter()
+        .map(|tensor| (0, tensor))
+        .collect();
+    let tensor_capacity = declared.len();
+    for shard in 2..=count {
+        let name = format!("{stem}-{shard:05}-of-{count:05}.gguf");
+        let shard_path = source.resolve(&name)?;
+        let shard_artifact = parse_header(&shard_path)?;
+        let (no, shard_count) = (
+            metadata_uint(&shard_artifact.metadata, "split.no"),
+            metadata_uint(&shard_artifact.metadata, "split.count"),
+        );
+        if no != Some(shard - 1) || shard_count != Some(count) {
+            return Err(malformed(format!(
+                "{name} declares split.no {no:?} of split.count {shard_count:?}, not file {}                  of {count}",
+                shard - 1
+            )));
+        }
+        let index = files.len();
+        files.push(GgufFile {
+            path: shard_path,
+            tensor_data_start: shard_artifact.tensor_data_start,
+        });
+        declared.extend(
+            shard_artifact
+                .tensors
+                .into_iter()
+                .map(|tensor| (index, tensor)),
+        );
+    }
+    if let Some(total) = metadata_uint(&artifact.metadata, "split.tensors.count")
+        && total != declared.len() as u64
+    {
+        return Err(malformed(format!(
+            "the files hold {} tensors, split.tensors.count says {total}",
+            declared.len()
+        )));
+    }
 
     let architecture = match artifact.metadata.get("general.architecture") {
         Some(magnetar_format_gguf::GgufMetadataValue::String(name)) => name.clone(),
         _ => String::new(),
     };
     let mut locations = BTreeMap::new();
-    let mut tensors = Vec::with_capacity(artifact.tensors.len());
-    for mut tensor in artifact.tensors {
+    let mut tensors = Vec::with_capacity(tensor_capacity);
+    for (file, mut tensor) in declared {
         let (file_offset, file_length) = match (tensor.offset_bytes, tensor.size_bytes) {
             (Some(offset), Some(length)) => (offset, length),
             _ => {
@@ -366,24 +502,26 @@ pub fn discover_and_parse_weights(
                 _ => {}
             }
         }
-        locations.insert(
+        let located = locations.insert(
             canonical.clone(),
             TensorLocation {
+                file,
                 file_offset,
                 file_length,
             },
         );
+        if located.is_some() {
+            return Err(malformed(format!(
+                "the files hold tensor '{canonical}' more than once"
+            )));
+        }
         tensor.name = canonical;
         tensors.push(tensor);
     }
 
     Ok((
         tensors,
-        GgufPayloadSource {
-            path,
-            tensor_data_start: artifact.tensor_data_start,
-            locations,
-        },
+        GgufPayloadSource { files, locations },
         artifact.metadata,
     ))
 }
@@ -459,6 +597,169 @@ mod tests {
         file.extend(std::iter::repeat_n(0u8, start_padding as usize));
         file.extend(data_section);
         file
+    }
+
+    fn kv_u16(key: &str, value: u16) -> Vec<u8> {
+        let mut out = gguf_string(key);
+        out.extend(le_u32(2)); // GGUF_METADATA_VALUE_TYPE_UINT16
+        out.extend(value.to_le_bytes());
+        out
+    }
+
+    fn f32_tensor(name: &'static str, values: &[f32]) -> TestTensor {
+        TestTensor {
+            name,
+            dimensions: vec![values.len() as u64],
+            ggml_type: 0,
+            data: values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        }
+    }
+
+    /// One shard of a split set, as llama.cpp writes it: `split.no` from
+    /// zero, `split.count`, and the total tensor count.
+    fn shard(no: u16, count: u16, total: u64, tensors: &[TestTensor]) -> Vec<u8> {
+        let mut entries = vec![
+            kv_u16("split.no", no),
+            kv_u16("split.count", count),
+            gguf_string("split.tensors.count"),
+        ];
+        let last = entries.last_mut().unwrap();
+        last.extend(le_u32(10)); // UINT64
+        last.extend(le_u64(total));
+        entries.push(kv_string("general.name", "split-model"));
+        build_gguf(&entries, tensors, 32)
+    }
+
+    fn bundle(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, ProductionModelSource) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let source = ProductionModelSource::authorized_local_bundle(
+            ModelArtifactSource::LocalPath(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
+        (dir, source)
+    }
+
+    fn read(source: &GgufPayloadSource, tensors: &[ModelTensorMetadata], name: &str) -> Vec<f32> {
+        let tensor = tensors.iter().find(|tensor| tensor.name == name).unwrap();
+        let bytes = source
+            .read_payload(&ProductionPayloadRange {
+                identity: name.into(),
+                offset: tensor.offset_bytes.unwrap(),
+                length: tensor.size_bytes.unwrap(),
+                digest: None,
+            })
+            .unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    /// A split set, named as llama.cpp names one or with `model.gguf` for its
+    /// first file, is one inventory whose tensors are each read from their
+    /// own file.
+    #[test]
+    fn a_split_set_is_one_inventory_read_from_each_file() {
+        let first = |total| {
+            shard(
+                0,
+                2,
+                total,
+                &[f32_tensor("output_norm.weight", &[1.0, 2.0])],
+            )
+        };
+        let second = |total| {
+            shard(
+                1,
+                2,
+                total,
+                &[f32_tensor("blk.0.attn_norm.weight", &[3.0, 4.0, 5.0])],
+            )
+        };
+        for files in [
+            vec![
+                ("model.gguf", first(2)),
+                ("model-00002-of-00002.gguf", second(2)),
+            ],
+            vec![
+                ("export-00001-of-00002.gguf", first(2)),
+                ("export-00002-of-00002.gguf", second(2)),
+            ],
+        ] {
+            let (_dir, source) = bundle(&files);
+            let (tensors, payload, metadata) = discover_and_parse_weights(&source).unwrap();
+            assert_eq!(
+                tensors.len(),
+                2,
+                "{files:?}",
+                files = files.iter().map(|f| f.0).collect::<Vec<_>>()
+            );
+            assert_eq!(payload.paths().len(), 2);
+            assert_eq!(read(&payload, &tensors, "final_norm"), [1.0, 2.0]);
+            assert_eq!(
+                read(&payload, &tensors, "layers.0.input_norm"),
+                [3.0, 4.0, 5.0]
+            );
+            assert!(metadata.contains_key("general.name"));
+        }
+    }
+
+    #[test]
+    fn a_split_set_that_is_not_whole_or_not_consistent_is_refused() {
+        let first =
+            |count, total| shard(0, count, total, &[f32_tensor("output_norm.weight", &[1.0])]);
+        let second = |no, count| {
+            shard(
+                no,
+                count,
+                2,
+                &[f32_tensor("blk.0.attn_norm.weight", &[2.0])],
+            )
+        };
+        // The second file is missing.
+        let (_dir, source) = bundle(&[("model.gguf", first(2, 2))]);
+        assert!(discover_and_parse_weights(&source).is_err());
+        // The second file is another file's position.
+        let (_dir, source) = bundle(&[
+            ("model.gguf", first(2, 2)),
+            ("model-00002-of-00002.gguf", second(0, 2)),
+        ]);
+        let error = discover_and_parse_weights(&source).unwrap_err().to_string();
+        assert!(error.contains("split.no"), "{error}");
+        // The files hold other tensors than the first one counts.
+        let (_dir, source) = bundle(&[
+            ("model.gguf", first(2, 3)),
+            ("model-00002-of-00002.gguf", second(1, 2)),
+        ]);
+        let error = discover_and_parse_weights(&source).unwrap_err().to_string();
+        assert!(error.contains("split.tensors.count"), "{error}");
+        // The same tensor in two files.
+        let (_dir, source) = bundle(&[
+            ("model.gguf", first(2, 2)),
+            (
+                "model-00002-of-00002.gguf",
+                shard(1, 2, 2, &[f32_tensor("output_norm.weight", &[9.0])]),
+            ),
+        ]);
+        let error = discover_and_parse_weights(&source).unwrap_err().to_string();
+        assert!(error.contains("more than once"), "{error}");
+        // Two split sets and no `model.gguf` to choose.
+        let (_dir, source) = bundle(&[
+            ("a-00001-of-00002.gguf", first(2, 2)),
+            ("b-00001-of-00002.gguf", first(2, 2)),
+        ]);
+        assert!(discover_and_parse_weights(&source).is_err());
+        // Nothing at all.
+        let (_dir, source) = bundle(&[]);
+        assert!(discover_and_parse_weights(&source).is_err());
     }
 
     #[test]
