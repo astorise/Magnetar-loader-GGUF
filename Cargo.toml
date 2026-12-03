@@ -25,6 +25,9 @@ sha2 = "0.11"
 # at a time and hinted a step ahead (`madvise(WILLNEED)`), never read whole.
 # The only `unsafe` in the crate is its `Mmap::map` call (`src/mapping.rs`).
 memmap2 = "0.9"
+# `posix_fadvise(DONTNEED)` on a verified payload (`MAGNETAR_GGUF_DROP_VERIFIED=1`): rustix's
+# safe call, already in the lock file through memmap2's dependencies.
+rustix = { version = "1", default-features = false, features = ["fs"] }
 # Real GGUF-embedded-vocabulary tokenizer construction (byte-level BPE,
 # matching Qwen2's real tokenizer shape): built programmatically from the
 # GGUF file's own `tokenizer.ggml.tokens`/`merges` arrays via `tokenizers`'

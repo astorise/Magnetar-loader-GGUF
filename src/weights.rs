@@ -137,6 +137,9 @@ impl ProductionArtifactPayloadSource for GgufPayloadSource {
         let mapping = self.map_tensor(&range.identity)?;
         if let Some(expected) = &range.digest {
             crate::mapping::verify_digest(&mapping, expected, &range.identity)?;
+            if crate::mapping::drop_verified() {
+                mapping.drop_cached();
+            }
         }
         Ok(Some(Arc::new(mapping)))
     }
