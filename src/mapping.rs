@@ -26,10 +26,31 @@ fn out_of_bounds(identity: &str) -> ProductionIngestionError {
     }
 }
 
+/// Whether the pages of a verified payload are dropped from the page cache
+/// (`MAGNETAR_GGUF_DROP_VERIFIED=1`): the load's digest check reads every tensor of every file
+/// once, and on a machine whose memory holds less than the files it leaves the page cache with
+/// the last of them (the n-gram table's 28 GB) and no expert.
+pub(crate) fn drop_verified() -> bool {
+    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| std::env::var("MAGNETAR_GGUF_DROP_VERIFIED").as_deref() == Ok("1"))
+}
+
+/// The advice given to the mapped experts (`MAGNETAR_GGUF_MAP_ADVICE=sequential`): when the
+/// experts are much larger than the page cache the kernel can stop reading ahead on a mapping,
+/// and each fault then reads one 4 KiB page; `MADV_SEQUENTIAL` has it read the drive's window.
+fn sequential_experts() -> bool {
+    static SEQUENTIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEQUENTIAL
+        .get_or_init(|| std::env::var("MAGNETAR_GGUF_MAP_ADVICE").as_deref() == Ok("sequential"))
+}
+
 /// A byte range of one file, mapped read-only.
 #[derive(Debug)]
 pub(crate) struct FileMapping {
     map: Mmap,
+    /// The same file, for dropping verified pages from the page cache.
+    #[cfg(unix)]
+    file: File,
     start: usize,
     len: usize,
 }
@@ -66,8 +87,46 @@ impl FileMapping {
         let Some((start, len)) = range else {
             return Err(out_of_bounds(identity));
         };
-        Ok(Self { map, start, len })
+        // The routed experts are read a whole expert at a time, in an order the kernel cannot
+        // see; the n-gram table's rows are read at random and keep the default.
+        #[cfg(unix)]
+        if sequential_experts() && identity.contains("experts") {
+            let _ = map.advise_range(memmap2::Advice::Sequential, start, len);
+        }
+        Ok(Self {
+            map,
+            #[cfg(unix)]
+            file,
+            start,
+            len,
+        })
     }
+
+    /// Drops this payload's pages from the page cache: unmaps them from this process first
+    /// (a mapped page is not dropped), then asks the kernel to forget them. A hint: a
+    /// failure leaves the pages where they are.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    pub(crate) fn drop_cached(&self) {
+        // SAFETY: a read-only shared mapping of a file: `MADV_DONTNEED` only unmaps its pages,
+        // which fault back in from the file the next time they are read.
+        let _ = unsafe {
+            self.map.unchecked_advise_range(
+                memmap2::UncheckedAdvice::DontNeed,
+                self.start,
+                self.len,
+            )
+        };
+        let _ = rustix::fs::fadvise(
+            &self.file,
+            self.start as u64,
+            std::num::NonZeroU64::new(self.len as u64),
+            rustix::fs::Advice::DontNeed,
+        );
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn drop_cached(&self) {}
 }
 
 impl MappedPayload for FileMapping {
@@ -143,5 +202,33 @@ pub(crate) fn verify_digest(
                 expected.value, computed.value
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Dropping a payload's pages from the page cache leaves its bytes as they were: the next
+    /// read faults them in from the file again.
+    #[test]
+    fn a_payload_read_after_its_pages_were_dropped_is_unchanged() {
+        let bytes: Vec<u8> = (0..3_000_000u32)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.flush().unwrap();
+        let (start, length) = (4_096usize, 2_000_000usize);
+        let mapping =
+            FileMapping::open(file.path(), start as u64, length as u64, "the table").unwrap();
+        let mut whole = vec![0u8; length];
+        mapping.read_at(0, &mut whole).unwrap();
+        assert_eq!(whole, bytes[start..start + length]);
+        mapping.drop_cached();
+        let mut again = vec![0u8; length];
+        mapping.read_at(0, &mut again).unwrap();
+        assert_eq!(again, whole);
     }
 }
