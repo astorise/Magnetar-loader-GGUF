@@ -12,6 +12,14 @@
 //! unless `MAGNETAR_GGUF_READAHEAD_BYTES` gives it a budget, never changes a byte a read
 //! returns, and gives way to the mapping on any error (a file system without `O_DIRECT`
 //! included).
+//!
+//! The buffers are taken, and every page of them touched, on a thread of their own when the first
+//! file is mapped, before any prompt asks for them (`MAGNETAR_GGUF_READAHEAD_PREFAULT=0` leaves
+//! that to the first reads): a container held to its memory limit with a full page cache reclaims
+//! page cache for every anonymous page it hands out, and the first 4K prompt of a process that had
+//! not read ahead before measured about 5 s longer than the next two (24.3 s against 18.9 and
+//! 18.7 s on the GPU runner, the container stalled 2.1 s on memory and hit its limit 918 times)
+//! for the same bytes read.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -291,11 +299,55 @@ impl Ring {
         }
     }
 
-    /// The process's read-ahead, or `None` when the environment gives it no budget.
+    /// The process's read-ahead, or `None` when the environment gives it no budget. The buffers
+    /// its budget allows are taken in the background from here, unless
+    /// `MAGNETAR_GGUF_READAHEAD_PREFAULT` is `0`.
     pub(crate) fn global() -> Option<Arc<Ring>> {
         static RING: OnceLock<Option<Arc<Ring>>> = OnceLock::new();
-        RING.get_or_init(|| Config::from_env().map(|config| Arc::new(Self::new(config))))
-            .clone()
+        RING.get_or_init(|| {
+            let ring = Arc::new(Self::new(Config::from_env()?));
+            let off = matches!(
+                std::env::var("MAGNETAR_GGUF_READAHEAD_PREFAULT")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("0")
+            );
+            if !off {
+                ring.prefault_in_background();
+            }
+            Some(ring)
+        })
+        .clone()
+    }
+
+    /// Takes the pool's buffers on a thread of their own. No thread, no pre-faulting: the first
+    /// reads take their buffers as they did.
+    fn prefault_in_background(&self) {
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("magnetar-gguf-readahead-prefault".to_string())
+            .spawn(move || Self::prefault(&shared));
+    }
+
+    /// Fills the pool with the budget's worth of buffers, every page of them touched (a zeroed
+    /// allocation maps its pages on the first write), so the reads find them taken.
+    fn prefault(shared: &Shared) {
+        let chunk = shared.config.chunk;
+        let room = |state: &State| {
+            !state.shutdown && (state.pool.len() as u64 + 1) * chunk <= shared.config.budget
+        };
+        while room(&shared.state.lock().unwrap()) {
+            let mut buffer = new_buffer(chunk);
+            for page in (0..buffer.len()).step_by(ALIGN as usize) {
+                buffer[page] = 1;
+            }
+            std::hint::black_box(&buffer);
+            let mut state = shared.state.lock().unwrap();
+            if !room(&state) {
+                return;
+            }
+            state.pool.push(buffer);
+        }
     }
 
     pub(crate) fn chunk(&self) -> u64 {
@@ -520,5 +572,38 @@ impl Ahead {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pool is filled with the budget's worth of buffers before any read asks for one, and
+    /// no more than that, however often it is asked.
+    #[test]
+    fn the_pool_is_filled_up_to_the_budget_and_no_further() {
+        let ring = Ring::new(Config {
+            budget: 64 << 20,
+            threads: 1,
+            chunk: 8 << 20,
+        });
+        Ring::prefault(&ring.shared);
+        assert_eq!(ring.shared.state.lock().unwrap().pool.len(), 8);
+        Ring::prefault(&ring.shared);
+        assert_eq!(ring.shared.state.lock().unwrap().pool.len(), 8);
+    }
+
+    /// A ring that is shutting down takes no buffers.
+    #[test]
+    fn a_ring_shutting_down_takes_no_buffers() {
+        let ring = Ring::new(Config {
+            budget: 64 << 20,
+            threads: 1,
+            chunk: 8 << 20,
+        });
+        ring.shared.state.lock().unwrap().shutdown = true;
+        Ring::prefault(&ring.shared);
+        assert!(ring.shared.state.lock().unwrap().pool.is_empty());
     }
 }
