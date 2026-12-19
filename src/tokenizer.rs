@@ -17,20 +17,12 @@ use magnetar_runtime::ModelDigest;
 use magnetar_runtime::production_model_ingestion::ProductionIngestionError;
 use magnetar_runtime::tokenizer::{
     DecodeInput, DecodeOutput, EncodeInput, EncodeOutput, SpecialToken, SpecialTokenKind,
-    TokenIdRange, TokenOffset, Tokenizer, TokenizerArtifactId, TokenizerError, TokenizerFamily,
-    TokenizerId, TokenizerMetadata, TokenizerRevision, TruncationPolicy,
+    TokenIdRange, Tokenizer, TokenizerArtifactId, TokenizerError, TokenizerFamily, TokenizerId,
+    TokenizerMetadata, TokenizerRevision, TruncationPolicy,
 };
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use tokenizers::decoders::byte_fallback::ByteFallback;
-use tokenizers::decoders::fuse::Fuse;
-use tokenizers::decoders::sequence::Sequence as DecoderSequence;
-use tokenizers::decoders::strip::Strip;
-use tokenizers::models::bpe::BPE;
-use tokenizers::normalizers::replace::Replace;
-use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
-use tokenizers::processors::template::TemplateProcessing;
-use tokenizers::{AddedToken, Tokenizer as HfTokenizerImpl};
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer as HfTokenizerImpl};
 
 fn malformed(reason: impl Into<String>) -> ProductionIngestionError {
     ProductionIngestionError::MalformedMetadata {
@@ -64,21 +56,36 @@ fn uint_value(metadata: &BTreeMap<String, GgufMetadataValue>, key: &str) -> Opti
     }
 }
 
+struct BuiltTokenizerSpec {
+    model: Value,
+    normalizer: Value,
+    pre_tokenizer: Value,
+    decoder: Value,
+}
+
+fn vocab_json(tokens: &[&str]) -> Map<String, Value> {
+    let mut map = Map::with_capacity(tokens.len());
+    for (id, token) in tokens.iter().enumerate() {
+        map.insert((*token).to_string(), json!(id as u32));
+    }
+    map
+}
+
 /// A byte-level BPE (`tokenizer.ggml.model == "gpt2"`, Qwen2's real
 /// tokenizer shape) from the vocabulary and `tokenizer.ggml.merges`.
 fn byte_level_bpe(
     metadata: &BTreeMap<String, GgufMetadataValue>,
-    vocab: tokenizers::models::bpe::Vocab,
-) -> Result<HfTokenizerImpl, ProductionIngestionError> {
+    tokens: &[&str],
+) -> Result<BuiltTokenizerSpec, ProductionIngestionError> {
     let merges_raw = string_array(metadata, "tokenizer.ggml.merges").ok_or_else(|| {
         malformed("GGUF metadata is missing required key 'tokenizer.ggml.merges'")
     })?;
-    let merges: tokenizers::models::bpe::Merges = merges_raw
+    let merges: Vec<Value> = merges_raw
         .iter()
         .map(|entry| {
             entry
                 .split_once(' ')
-                .map(|(left, right)| (left.to_string(), right.to_string()))
+                .map(|(left, right)| json!([left, right]))
                 .ok_or_else(|| {
                     malformed(format!(
                         "GGUF tokenizer.ggml.merges entry '{entry}' is not a space-separated pair"
@@ -86,41 +93,38 @@ fn byte_level_bpe(
                 })
         })
         .collect::<Result<_, _>>()?;
-    let bpe = BPE::builder()
-        .vocab_and_merges(vocab, merges)
-        .byte_fallback(false)
-        .build()
-        .map_err(|error| {
-            malformed(format!(
-                "GGUF vocabulary failed to build a BPE model: {error}"
-            ))
-        })?;
-    let mut inner = HfTokenizerImpl::new(bpe);
-    // No space before the text, as llama.cpp and the checkpoints' own
-    // `tokenizer.json` (`add_prefix_space: false`): `ByteLevel::default()`
-    // adds one, which turns a leading "The" into "ĠThe".
-    inner.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
-    inner.with_decoder(Some(ByteLevel::default()));
-    Ok(inner)
+    Ok(BuiltTokenizerSpec {
+        model: json!({
+            "type": "BPE",
+            "vocab": vocab_json(tokens),
+            "merges": merges,
+            "byte_fallback": false,
+            "fuse_unk": false,
+        }),
+        normalizer: Value::Null,
+        pre_tokenizer: json!({
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": true,
+        }),
+        decoder: json!({
+            "type": "ByteLevel",
+            "add_prefix_space": true,
+            "trim_offsets": true,
+            "use_regex": true,
+        }),
+    })
 }
 
 /// llama.cpp's `token_type` for an ordinary vocabulary piece.
 const NORMAL_TOKEN_TYPE: i32 = 1;
 
-/// A SentencePiece BPE (`tokenizer.ggml.model == "llama"`): GGUF stores
-/// its pieces with their scores and no merges. SentencePiece BPE merges,
-/// at each step, the adjacent pair whose concatenation is the
-/// highest-scoring piece; the equivalent ranked merge list pairs every
-/// normal piece's splits into two pieces, ranked by the merged piece's
-/// score (as `tokenizers`' own SentencePiece conversion does). Pieces
-/// missing from the vocabulary fall back to their `<0xXX>` byte pieces;
-/// `▁` stands for a space and starts the text, as the upstream
-/// `tokenizer.json` does (`Metaspace`, prepended to the first segment).
+/// A SentencePiece BPE (`tokenizer.ggml.model == "llama"`).
 fn sentencepiece_bpe(
     metadata: &BTreeMap<String, GgufMetadataValue>,
     tokens: &[&str],
-    vocab: tokenizers::models::bpe::Vocab,
-) -> Result<HfTokenizerImpl, ProductionIngestionError> {
+) -> Result<BuiltTokenizerSpec, ProductionIngestionError> {
     let scores: Vec<f32> = match metadata.get("tokenizer.ggml.scores") {
         Some(GgufMetadataValue::Array(values)) => values
             .iter()
@@ -156,6 +160,12 @@ fn sentencepiece_bpe(
         )));
     }
 
+    let vocab_lookup: std::collections::HashMap<&str, u32> = tokens
+        .iter()
+        .enumerate()
+        .map(|(id, token)| (*token, id as u32))
+        .collect();
+
     // (merged score, merged id, left id, right id, left, right).
     let mut ranked = Vec::new();
     for (id, piece) in tokens.iter().enumerate() {
@@ -164,7 +174,9 @@ fn sentencepiece_bpe(
         }
         for (split, _) in piece.char_indices().skip(1) {
             let (left, right) = piece.split_at(split);
-            if let (Some(&left_id), Some(&right_id)) = (vocab.get(left), vocab.get(right)) {
+            if let (Some(&left_id), Some(&right_id)) =
+                (vocab_lookup.get(left), vocab_lookup.get(right))
+            {
                 ranked.push((scores[id], id as u32, left_id, right_id, left, right));
             }
         }
@@ -175,59 +187,55 @@ fn sentencepiece_bpe(
             .then(a.2.cmp(&b.2))
             .then(a.3.cmp(&b.3))
     });
-    let merges: tokenizers::models::bpe::Merges = ranked
+    let merges: Vec<Value> = ranked
         .into_iter()
-        .map(|(_, _, _, _, left, right)| (left.to_string(), right.to_string()))
+        .map(|(_, _, _, _, left, right)| json!([left, right]))
         .collect();
 
-    let mut builder = BPE::builder()
-        .vocab_and_merges(vocab, merges)
-        .byte_fallback(true)
-        .fuse_unk(true);
-    if let Some(unknown) = uint_value(metadata, "tokenizer.ggml.unknown_token_id")
+    let unk_token = uint_value(metadata, "tokenizer.ggml.unknown_token_id")
         .and_then(|id| tokens.get(id as usize))
-    {
-        builder = builder.unk_token((*unknown).to_string());
-    }
-    let bpe = builder.build().map_err(|error| {
-        malformed(format!(
-            "GGUF vocabulary failed to build a SentencePiece BPE model: {error}"
-        ))
-    })?;
-    let mut inner = HfTokenizerImpl::new(bpe);
-    inner.with_pre_tokenizer(Some(Metaspace::new(
-        '\u{2581}',
-        PrependScheme::First,
-        false,
-    )));
-    let space = Replace::new("\u{2581}", " ")
-        .map_err(|error| malformed(format!("the SentencePiece decoder failed: {error}")))?;
-    inner.with_decoder(Some(DecoderSequence::new(vec![
-        space.into(),
-        ByteFallback::new().into(),
-        Fuse::new().into(),
-        Strip::new(' ', 1, 0).into(),
-    ])));
-    Ok(inner)
+        .copied();
+    Ok(BuiltTokenizerSpec {
+        model: json!({
+            "type": "BPE",
+            "vocab": vocab_json(tokens),
+            "merges": merges,
+            "byte_fallback": true,
+            "fuse_unk": true,
+            "unk_token": unk_token,
+        }),
+        normalizer: Value::Null,
+        pre_tokenizer: json!({
+            "type": "Metaspace",
+            "replacement": "\u{2581}",
+            "prepend_scheme": "first",
+            "split": false,
+        }),
+        decoder: json!({
+            "type": "Sequence",
+            "decoders": [
+                {
+                    "type": "Replace",
+                    "pattern": { "String": "\u{2581}" },
+                    "content": " ",
+                },
+                { "type": "ByteFallback" },
+                { "type": "Fuse" },
+                { "type": "Strip", "content": " ", "start": 1, "stop": 0 },
+            ],
+        }),
+    })
 }
 
-/// Gemma 4's tokenizer (`tokenizer.ggml.model == "gemma4"`): a BPE over
-/// SentencePiece-style pieces with explicit `tokenizer.ggml.merges`, as the
-/// upstream `tokenizer.json` describes it. Spaces become `▁` before
-/// merging, no space is added before the text, every unknown character
-/// falls back to its `<0xXX>` byte pieces, and decoding turns `▁` back into
-/// spaces.
+/// Gemma 4's tokenizer (`tokenizer.ggml.model == "gemma4"`).
 fn gemma4_bpe(
     metadata: &BTreeMap<String, GgufMetadataValue>,
     tokens: &[&str],
-    vocab: tokenizers::models::bpe::Vocab,
-) -> Result<HfTokenizerImpl, ProductionIngestionError> {
+) -> Result<BuiltTokenizerSpec, ProductionIngestionError> {
     let merges_raw = string_array(metadata, "tokenizer.ggml.merges").ok_or_else(|| {
         malformed("GGUF metadata is missing required key 'tokenizer.ggml.merges'")
     })?;
-    // A merge is "left right", split at the first space after the left
-    // piece's first character, as llama.cpp reads it.
-    let merges: tokenizers::models::bpe::Merges = merges_raw
+    let merges: Vec<Value> = merges_raw
         .iter()
         .map(|entry| {
             let first = entry.chars().next().map_or(0, char::len_utf8);
@@ -235,7 +243,7 @@ fn gemma4_bpe(
                 .find(' ')
                 .map(|at| {
                     let (left, right) = entry.split_at(first + at);
-                    (left.to_string(), right[1..].to_string())
+                    json!([left, &right[1..]])
                 })
                 .ok_or_else(|| {
                     malformed(format!(
@@ -244,34 +252,37 @@ fn gemma4_bpe(
                 })
         })
         .collect::<Result<_, _>>()?;
-    let mut builder = BPE::builder()
-        .vocab_and_merges(vocab, merges)
-        .byte_fallback(true)
-        .fuse_unk(true);
-    if let Some(unknown) = uint_value(metadata, "tokenizer.ggml.unknown_token_id")
+    let unk_token = uint_value(metadata, "tokenizer.ggml.unknown_token_id")
         .and_then(|id| tokens.get(id as usize))
-    {
-        builder = builder.unk_token((*unknown).to_string());
-    }
-    let bpe = builder.build().map_err(|error| {
-        malformed(format!(
-            "GGUF vocabulary failed to build a Gemma 4 BPE model: {error}"
-        ))
-    })?;
-    let mut inner = HfTokenizerImpl::new(bpe);
-    let to_marker = Replace::new(" ", "\u{2581}")
-        .map_err(|error| malformed(format!("the Gemma 4 normalizer failed: {error}")))?;
-    inner
-        .with_normalizer(Some(to_marker))
-        .map_err(|error| malformed(format!("the Gemma 4 normalizer failed: {error}")))?;
-    let to_space = Replace::new("\u{2581}", " ")
-        .map_err(|error| malformed(format!("the Gemma 4 decoder failed: {error}")))?;
-    inner.with_decoder(Some(DecoderSequence::new(vec![
-        to_space.into(),
-        ByteFallback::new().into(),
-        Fuse::new().into(),
-    ])));
-    Ok(inner)
+        .copied();
+    Ok(BuiltTokenizerSpec {
+        model: json!({
+            "type": "BPE",
+            "vocab": vocab_json(tokens),
+            "merges": merges,
+            "byte_fallback": true,
+            "fuse_unk": true,
+            "unk_token": unk_token,
+        }),
+        normalizer: json!({
+            "type": "Replace",
+            "pattern": { "String": " " },
+            "content": "\u{2581}",
+        }),
+        pre_tokenizer: Value::Null,
+        decoder: json!({
+            "type": "Sequence",
+            "decoders": [
+                {
+                    "type": "Replace",
+                    "pattern": { "String": "\u{2581}" },
+                    "content": " ",
+                },
+                { "type": "ByteFallback" },
+                { "type": "Fuse" },
+            ],
+        }),
+    })
 }
 
 /// Real, GGUF-embedded-vocabulary [`Tokenizer`] implementation
@@ -322,24 +333,14 @@ impl GgufTokenizer {
                  model's real embedding table row count {expected}"
             )));
         }
-        let vocab: tokenizers::models::bpe::Vocab = tokens
-            .iter()
-            .enumerate()
-            .map(|(id, token)| ((*token).to_string(), id as u32))
-            .collect();
-
-        let (mut inner, family, byte_fallback) = match model_kind {
-            "gpt2" => (byte_level_bpe(metadata, vocab)?, "gguf-gpt2-bpe", false),
+        let (spec, family, byte_fallback) = match model_kind {
+            "gpt2" => (byte_level_bpe(metadata, &tokens)?, "gguf-gpt2-bpe", false),
             "llama" => (
-                sentencepiece_bpe(metadata, &tokens, vocab)?,
+                sentencepiece_bpe(metadata, &tokens)?,
                 "gguf-llama-spm",
                 true,
             ),
-            "gemma4" => (
-                gemma4_bpe(metadata, &tokens, vocab)?,
-                "gguf-gemma4-bpe",
-                true,
-            ),
+            "gemma4" => (gemma4_bpe(metadata, &tokens)?, "gguf-gemma4-bpe", true),
             other => {
                 return Err(ProductionIngestionError::UnsupportedFormat {
                     reason: format!(
@@ -351,57 +352,79 @@ impl GgufTokenizer {
             }
         };
 
-        // Every CONTROL-type token (llama.cpp's `token_type` enum value 3
-        // -- BOS/EOS/PAD and similar) must be added as a special token so
-        // it is never split by BPE merging and is correctly excluded by
-        // `skip_special_tokens` at decode time, exactly like a real
-        // `tokenizer.json`'s own `added_tokens` entries.
+        let mut added_tokens: Vec<Value> = Vec::new();
         if let Some(GgufMetadataValue::Array(token_types)) =
             metadata.get("tokenizer.ggml.token_type")
         {
             const CONTROL_TOKEN_TYPE: i32 = 3;
-            let special_tokens: Vec<AddedToken> = token_types
-                .iter()
-                .enumerate()
-                .filter_map(|(id, kind)| match kind {
-                    GgufMetadataValue::Int32(value) if *value == CONTROL_TOKEN_TYPE => {
-                        tokens.get(id).map(|text| AddedToken::from(*text, true))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !special_tokens.is_empty() {
-                inner.add_special_tokens(special_tokens).map_err(|error| {
-                    malformed(format!("GGUF control tokens failed to register: {error}"))
-                })?;
+            for (id, kind) in token_types.iter().enumerate() {
+                if matches!(kind, GgufMetadataValue::Int32(value) if *value == CONTROL_TOKEN_TYPE)
+                    && let Some(text) = tokens.get(id)
+                {
+                    added_tokens.push(json!({
+                        "id": id as u32,
+                        "content": *text,
+                        "single_word": false,
+                        "lstrip": false,
+                        "rstrip": false,
+                        "normalized": false,
+                        "special": true,
+                    }));
+                }
             }
         }
 
-        // `tokenizer.ggml.add_bos_token`: the checkpoint's prompts start
-        // with its beginning-of-sequence token, as the upstream
-        // `tokenizer.json`'s template processor adds it.
-        if matches!(
+        let post_processor = if matches!(
             metadata.get("tokenizer.ggml.add_bos_token"),
             Some(GgufMetadataValue::Bool(true))
-        ) && let Some(bos) = uint_value(metadata, "tokenizer.ggml.bos_token_id")
-            .and_then(|id| u32::try_from(id).ok())
+        ) && let Some(bos) =
+            uint_value(metadata, "tokenizer.ggml.bos_token_id")
+                .and_then(|id| u32::try_from(id).ok())
             && let Some(text) = tokens.get(bos as usize)
         {
-            let processor = TemplateProcessing::builder()
-                .try_single(format!("{text} $A"))
-                .and_then(|builder| {
-                    builder
-                        .special_tokens(vec![((*text).to_string(), bos)])
-                        .build()
-                        .map_err(|error| error.to_string())
-                })
-                .map_err(|error| {
-                    malformed(format!(
-                        "the beginning-of-sequence template failed: {error}"
-                    ))
-                })?;
-            inner.with_post_processor(Some(processor));
-        }
+            let mut special_map = Map::new();
+            special_map.insert(
+                (*text).to_string(),
+                json!({
+                    "id": *text,
+                    "ids": [bos],
+                    "tokens": [*text],
+                }),
+            );
+            json!({
+                "type": "TemplateProcessing",
+                "single": [
+                    { "SpecialToken": { "id": *text, "type_id": 0 } },
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                ],
+                "pair": [
+                    { "SpecialToken": { "id": *text, "type_id": 0 } },
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "Sequence": { "id": "B", "type_id": 1 } },
+                ],
+                "special_tokens": special_map,
+            })
+        } else {
+            Value::Null
+        };
+
+        let tokenizer_json = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": spec.normalizer,
+            "pre_tokenizer": spec.pre_tokenizer,
+            "post_processor": post_processor,
+            "decoder": spec.decoder,
+            "model": spec.model,
+        }))
+        .map_err(|error| malformed(format!("GGUF tokenizer JSON serialization failed: {error}")))?;
+        let inner = tokenizers::from_bytes(&tokenizer_json).map_err(|error| {
+            malformed(format!(
+                "GGUF vocabulary failed to build a tokenizer: {error}"
+            ))
+        })?;
 
         // `TokenizerMetadata::validate` rejects two special tokens sharing
         // the same id, regardless of kind -- a real constraint this
@@ -475,7 +498,10 @@ impl GgufTokenizer {
             family: TokenizerFamily::new(family).map_err(|error| malformed(error.to_string()))?,
             revision: TokenizerRevision::new("1").map_err(|error| malformed(error.to_string()))?,
             vocabulary_size,
-            added_token_count: inner.get_added_tokens_decoder().len() as u32,
+            added_token_count: inner
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .count() as u32,
             token_id_range: TokenIdRange::new(0, max_id),
             model_max_length: None,
             special_tokens,
@@ -483,7 +509,7 @@ impl GgufTokenizer {
             byte_fallback,
             normalization: None,
             pre_tokenizer: None,
-            supports_offsets: true,
+            supports_offsets: false,
             supports_token_type_ids: false,
             supports_browser: false,
         };
@@ -507,25 +533,19 @@ impl Tokenizer for GgufTokenizer {
         if input.return_offsets && !self.metadata.supports_offsets {
             return Err(TokenizerError::OffsetsUnsupported);
         }
-        let encoding = self
+        let encode_options =
+            EncodeOptions::default().with_add_special_tokens(input.add_special_tokens);
+        let encodings = self
             .inner
-            .encode(input.text.as_str(), input.add_special_tokens)
+            .encode(input.text.as_str(), &encode_options)
+            .wait()
             .map_err(|error| TokenizerError::BatchInputInvalid {
                 message: error.to_string(),
             })?;
-        let mut token_ids: Vec<u32> = encoding.get_ids().to_vec();
-        let mut offsets: Option<Vec<TokenOffset>> = input.return_offsets.then(|| {
-            encoding
-                .get_offsets()
-                .iter()
-                .map(|(start, end)| TokenOffset {
-                    byte_start: *start as u32,
-                    byte_end: *end as u32,
-                    char_start: Some(*start as u32),
-                    char_end: Some(*end as u32),
-                })
-                .collect()
-        });
+        let mut token_ids: Vec<u32> = encodings
+            .first()
+            .map(|encoding| encoding.ids().to_vec())
+            .unwrap_or_default();
 
         let limit = input.max_tokens;
         if let Some(limit) = limit
@@ -541,15 +561,9 @@ impl Tokenizer for GgufTokenizer {
                 TruncationPolicy::Left | TruncationPolicy::ClientPolicy => {
                     let drop = token_ids.len() - limit;
                     token_ids.drain(0..drop);
-                    if let Some(offsets) = &mut offsets {
-                        offsets.drain(0..drop);
-                    }
                 }
                 TruncationPolicy::Right | TruncationPolicy::ModelDefault => {
                     token_ids.truncate(limit);
-                    if let Some(offsets) = &mut offsets {
-                        offsets.truncate(limit);
-                    }
                 }
                 TruncationPolicy::Middle => {
                     let left = limit / 2;
@@ -558,11 +572,6 @@ impl Tokenizer for GgufTokenizer {
                     let mut truncated = token_ids[..left].to_vec();
                     truncated.extend_from_slice(&token_ids[tail_start..]);
                     token_ids = truncated;
-                    if let Some(offsets) = &mut offsets {
-                        let mut truncated = offsets[..left].to_vec();
-                        truncated.extend_from_slice(&offsets[tail_start..]);
-                        *offsets = truncated;
-                    }
                 }
             }
         }
@@ -572,7 +581,7 @@ impl Tokenizer for GgufTokenizer {
             attention_mask: Some(vec![1u8; token_ids.len()]),
             token_type_ids: None,
             token_ids,
-            offsets,
+            offsets: None,
             diagnostics: Vec::new(),
         })
     }
@@ -583,9 +592,11 @@ impl Tokenizer for GgufTokenizer {
                 return Err(TokenizerError::InvalidTokenId { token_id: *id });
             }
         }
+        let decode_options =
+            DecodeOptions::default().with_skip_special_tokens(input.skip_special_tokens);
         let text = self
             .inner
-            .decode(&input.token_ids, input.skip_special_tokens)
+            .decode(&input.token_ids, &decode_options)
             .map_err(|error| TokenizerError::InvalidUtf8 {
                 message: error.to_string(),
             })?;
@@ -706,10 +717,22 @@ mod tests {
             "tokenizer.ggml.model".into(),
             GgufMetadataValue::String("gemma4".into()),
         );
-        metadata.insert(
-            "tokenizer.ggml.tokens".into(),
-            strings(&["<unk>", "h", "i", "\u{2581}", "hi", "\u{2581}hi", "<0x21>"]),
-        );
+        let mut tokens: Vec<String> = vec![
+            "<unk>".into(),
+            "h".into(),
+            "i".into(),
+            "\u{2581}".into(),
+            "hi".into(),
+            "\u{2581}hi".into(),
+            "<0x21>".into(),
+        ];
+        for byte in 0u8..=u8::MAX {
+            if byte != 0x21 {
+                tokens.push(format!("<0x{byte:02X}>"));
+            }
+        }
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        metadata.insert("tokenizer.ggml.tokens".into(), strings(&token_refs));
         metadata.insert(
             "tokenizer.ggml.merges".into(),
             strings(&["h i", "\u{2581} hi"]),
@@ -719,7 +742,8 @@ mod tests {
             GgufMetadataValue::UInt32(0),
         );
         let tokenizer =
-            GgufTokenizer::from_gguf_metadata(&metadata, "gemma4-test", Some(7)).unwrap();
+            GgufTokenizer::from_gguf_metadata(&metadata, "gemma4-test", Some(tokens.len() as u64))
+                .unwrap();
         let encode = |text: &str| tokenizer.encode(EncodeInput::new(text)).unwrap().token_ids;
         assert_eq!(encode("hi"), vec![4]);
         assert_eq!(encode("hi hi!"), vec![4, 5, 6]);
@@ -785,7 +809,8 @@ mod upstream_parity {
         let header = std::fs::read(std::env::var(header_env).unwrap()).unwrap();
         let artifact = magnetar_format_gguf::parse_prefix(&header, u64::MAX / 4).unwrap();
         let ours = GgufTokenizer::from_gguf_metadata(&artifact.metadata, "parity", None).unwrap();
-        let upstream = HfTokenizerImpl::from_file(std::env::var(json_env).unwrap()).unwrap();
+        let upstream_bytes = std::fs::read(std::env::var(json_env).unwrap()).unwrap();
+        let upstream = tokenizers::from_bytes(&upstream_bytes).unwrap();
         (ours, upstream)
     }
 
@@ -816,15 +841,23 @@ mod upstream_parity {
         );
         for text in CORPUS {
             for special in [true, false] {
-                let expected = upstream.encode(text, special).unwrap().get_ids().to_vec();
+                let encode_options = EncodeOptions::default().with_add_special_tokens(special);
+                let expected = upstream
+                    .encode(text, &encode_options)
+                    .wait()
+                    .unwrap()
+                    .first()
+                    .map(|encoding| encoding.ids().to_vec())
+                    .unwrap_or_default();
                 let actual = encode(&ours, text, special);
                 assert_eq!(
                     actual, expected,
                     "encoding {text:?} (special tokens {special})"
                 );
+                let decode_options = DecodeOptions::default().with_skip_special_tokens(true);
                 assert_eq!(
                     decode(&ours, actual),
-                    upstream.decode(&expected, true).unwrap(),
+                    upstream.decode(&expected, &decode_options).unwrap(),
                     "decoding {text:?}"
                 );
             }
@@ -859,7 +892,14 @@ mod upstream_parity {
             .special_token(SpecialTokenKind::Bos)
             .map(|token| token.id);
         for text in CORPUS {
-            let expected = upstream.encode(text, false).unwrap().get_ids().to_vec();
+            let encode_options = EncodeOptions::default().with_add_special_tokens(false);
+            let expected = upstream
+                .encode(text, &encode_options)
+                .wait()
+                .unwrap()
+                .first()
+                .map(|encoding| encoding.ids().to_vec())
+                .unwrap_or_default();
             let actual = encode(&ours, text, false);
             assert_eq!(actual, expected, "encoding {text:?}");
             let with_special = encode(&ours, text, true);
@@ -870,9 +910,10 @@ mod upstream_parity {
                         && with_special[1..] == expected[..]),
                 "encoding {text:?} with special tokens: {with_special:?}"
             );
+            let decode_options = DecodeOptions::default().with_skip_special_tokens(true);
             assert_eq!(
                 decode(&ours, actual),
-                upstream.decode(&expected, true).unwrap(),
+                upstream.decode(&expected, &decode_options).unwrap(),
                 "decoding {text:?}"
             );
         }

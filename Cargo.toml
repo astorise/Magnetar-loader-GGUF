@@ -35,7 +35,8 @@ rustix = { version = "1", default-features = false, features = ["fs"] }
 # (GGUF embeds the vocabulary directly, unlike a Hugging Face bundle).
 # Kept out of `magnetar-runtime` entirely, matching `loaders/huggingface`'s
 # own use of this crate.
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+serde_json = "1"
+tokenizers = { version = "1.0", features = ["regex"] }
 
 [dev-dependencies]
 tempfile = "3"
