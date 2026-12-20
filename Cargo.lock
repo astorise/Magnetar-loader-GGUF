@@ -1092,7 +1092,7 @@ dependencies = [
 name = "magnetar-format-gguf"
 version = "1.0.0"
 dependencies = [
- "magnetar-runtime",
+ "magnetar-model",
 ]
 
 [[package]]
