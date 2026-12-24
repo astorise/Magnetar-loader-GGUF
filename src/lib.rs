@@ -33,6 +33,7 @@ mod qwen4exp_values;
 #[cfg(target_os = "linux")]
 mod readahead;
 mod rope_rows;
+mod text_splitting;
 mod tokenizer;
 mod weight_layout;
 mod weights;

@@ -12,6 +12,7 @@
 //! is construction. Kept entirely outside `magnetar-runtime` -- this crate
 //! and `loaders/huggingface` each depend on `tokenizers` independently.
 
+use crate::text_splitting::TextSplitting;
 use magnetar_format_gguf::GgufMetadataValue;
 use magnetar_runtime::ModelDigest;
 use magnetar_runtime::production_model_ingestion::ProductionIngestionError;
@@ -72,7 +73,8 @@ fn vocab_json(tokens: &[&str]) -> Map<String, Value> {
 }
 
 /// A byte-level BPE (`tokenizer.ggml.model == "gpt2"`, Qwen2's real
-/// tokenizer shape) from the vocabulary and `tokenizer.ggml.merges`.
+/// tokenizer shape) from the vocabulary and `tokenizer.ggml.merges`, its text
+/// split as `tokenizer.ggml.pre` says.
 fn byte_level_bpe(
     metadata: &BTreeMap<String, GgufMetadataValue>,
     tokens: &[&str],
@@ -93,6 +95,7 @@ fn byte_level_bpe(
                 })
         })
         .collect::<Result<_, _>>()?;
+    let splitting = TextSplitting::from_metadata(metadata)?;
     Ok(BuiltTokenizerSpec {
         model: json!({
             "type": "BPE",
@@ -100,14 +103,10 @@ fn byte_level_bpe(
             "merges": merges,
             "byte_fallback": false,
             "fuse_unk": false,
+            "ignore_merges": splitting.ignore_merges,
         }),
-        normalizer: Value::Null,
-        pre_tokenizer: json!({
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": true,
-        }),
+        normalizer: splitting.normalizer,
+        pre_tokenizer: splitting.pre_tokenizer,
         decoder: json!({
             "type": "ByteLevel",
             "add_prefix_space": true,
@@ -356,9 +355,15 @@ impl GgufTokenizer {
         if let Some(GgufMetadataValue::Array(token_types)) =
             metadata.get("tokenizer.ggml.token_type")
         {
+            // Both are matched whole in the text. A user-defined token
+            // (Qwen's `<think>` and `<tool_call>`) is text the model writes:
+            // decoding keeps it.
             const CONTROL_TOKEN_TYPE: i32 = 3;
+            const USER_DEFINED_TOKEN_TYPE: i32 = 4;
             for (id, kind) in token_types.iter().enumerate() {
-                if matches!(kind, GgufMetadataValue::Int32(value) if *value == CONTROL_TOKEN_TYPE)
+                if let GgufMetadataValue::Int32(
+                    kind @ (CONTROL_TOKEN_TYPE | USER_DEFINED_TOKEN_TYPE),
+                ) = kind
                     && let Some(text) = tokens.get(id)
                 {
                     added_tokens.push(json!({
@@ -368,7 +373,7 @@ impl GgufTokenizer {
                         "lstrip": false,
                         "rstrip": false,
                         "normalized": false,
-                        "special": true,
+                        "special": *kind == CONTROL_TOKEN_TYPE,
                     }));
                 }
             }
@@ -787,12 +792,18 @@ mod tests {
 /// `MAGNETAR_GGUF_BPE_HEADER` (a byte-level BPE one) to a prefix of a GGUF
 /// file holding its whole header, and the matching
 /// `MAGNETAR_GGUF_{SPM,GEMMA4,BPE}_TOKENIZER_JSON` to the same checkpoint's
-/// `tokenizer.json`.
+/// `tokenizer.json`. `MAGNETAR_GGUF_PARITY_TEXT` adds a text file to the texts.
 #[cfg(test)]
 mod upstream_parity {
     use super::*;
 
-    const CORPUS: [&str; 10] = [
+    const CORPUS: [&str; 16] = [
+        "First line.\nSecond line!\n\n- item: 1,234.56\n- item?\r\n\r\nEnd.",
+        "I'M sure they'Ll say it's DON'T, won't they?",
+        "{\n  \"key\": [1, 22, 333, 4444],\n  \"b\": null\n}\n",
+        "e\u{301}te\u{301} \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{6771}\u{4eac}abc \u{d55c}\u{ad6d}",
+        "<|im_start|>assistant\n<think>\nLet me see.\n</think>\n\n<tool_call>{}</tool_call>",
+        "camelCaseWords HTTPServer x_1 a  \t b   \n   c",
         "The capital of France is",
         "Hello, world!",
         " leading space and  double  spaces",
@@ -804,6 +815,17 @@ mod upstream_parity {
         "Unbelievably, internationalization is antidisestablishmentarianism.",
         "",
     ];
+
+    /// `CORPUS`, then the file of `MAGNETAR_GGUF_PARITY_TEXT` by pieces of
+    /// about 4,000 bytes.
+    fn texts() -> Vec<String> {
+        let mut texts: Vec<String> = CORPUS.iter().map(|text| text.to_string()).collect();
+        if let Ok(path) = std::env::var("MAGNETAR_GGUF_PARITY_TEXT") {
+            let characters: Vec<char> = std::fs::read_to_string(path).unwrap().chars().collect();
+            texts.extend(characters.chunks(4_000).map(|piece| piece.iter().collect()));
+        }
+        texts
+    }
 
     fn tokenizers(header_env: &str, json_env: &str) -> (GgufTokenizer, HfTokenizerImpl) {
         let header = std::fs::read(std::env::var(header_env).unwrap()).unwrap();
@@ -839,7 +861,8 @@ mod upstream_parity {
             "MAGNETAR_GGUF_SPM_HEADER",
             "MAGNETAR_GGUF_SPM_TOKENIZER_JSON",
         );
-        for text in CORPUS {
+        for text in texts() {
+            let text = text.as_str();
             for special in [true, false] {
                 let encode_options = EncodeOptions::default().with_add_special_tokens(special);
                 let expected = upstream
@@ -891,7 +914,8 @@ mod upstream_parity {
             .metadata()
             .special_token(SpecialTokenKind::Bos)
             .map(|token| token.id);
-        for text in CORPUS {
+        for text in texts() {
+            let text = text.as_str();
             let encode_options = EncodeOptions::default().with_add_special_tokens(false);
             let expected = upstream
                 .encode(text, &encode_options)

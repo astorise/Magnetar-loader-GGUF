@@ -25,7 +25,11 @@ applies unchanged. The normalized activation is SiLU for GGUF's `llama`,
 Llama 3.1+) is rejected. The tokenizer is a byte-level BPE
 (`tokenizer.ggml.model = gpt2`) or a SentencePiece BPE (`llama`, rebuilt
 from the pieces' scores with byte fallback, matching the upstream
-`tokenizer.json`). The header is parsed from a prefix of the file and the
+`tokenizer.json`). A byte-level BPE splits text by the rule the file names in
+`tokenizer.ggml.pre` (`src/text_splitting.rs`): `qwen2`, `deepseek-r1-qwen`,
+`qwen35`, `llama-bpe` (`llama3`, `llama-v3`), `smollm`, `tekken`,
+`deepseek-llm`, `deepseek-coder`, `deepseek-v3`, or GPT-2's (`gpt-2`,
+`default`, none named); any other name is refused. The header is parsed from a prefix of the file and the
 file digest is streamed, so a multi-gigabyte checkpoint is never read into
 memory whole. A GGUF file may declare `F32`/`F16`/`BF16` tensors, or
 `Q8_0`/`Q4_K`/`Q5_K` block-quantized tensors, whose bytes are served
