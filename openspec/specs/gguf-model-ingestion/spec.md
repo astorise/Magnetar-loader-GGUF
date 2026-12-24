@@ -75,6 +75,28 @@ The GGUF ingestor's tokenizer construction SHALL build a real tokenizer directly
 - **WHEN** a byte-level BPE tokenizer built from a GGUF file encodes text that does not start with a space
 - **THEN** the first token is the text's own first piece, not one carrying a leading space, as llama.cpp and the checkpoint's upstream `tokenizer.json` encode it
 
+### Requirement: GGUF Ingestion Splits Text As The File Names
+
+A byte-level BPE tokenizer built from a GGUF file SHALL split text by the rule the file names in `tokenizer.ggml.pre`, with the normalization and the use of merges of the upstream `tokenizer.json` that rule comes from. A file that names no rule, or `default`, SHALL be split by GPT-2's pattern. A name the loader does not know SHALL be refused by that name, and SHALL NOT be replaced by another rule.
+
+A token the file declares control or user-defined SHALL be matched whole in the text. Decoding that skips special tokens SHALL skip the control tokens and keep the user-defined ones.
+
+#### Scenario: A Qwen2 file keeps punctuation with the newline after it
+- **WHEN** a file whose `tokenizer.ggml.pre` is `qwen2` encodes `Hello.` followed by a newline
+- **THEN** the full stop and the newline are one token, as the checkpoint's upstream `tokenizer.json` encodes them
+
+#### Scenario: Parity with the upstream tokenizers
+- **WHEN** a tokenizer is built from a real file naming `qwen2`, `deepseek-r1-qwen`, `qwen35`, `llama-bpe`, `smollm`, `tekken`, `deepseek-llm` or `deepseek-v3`
+- **THEN** it encodes and decodes the parity texts exactly as that checkpoint's `tokenizer.json` does
+
+#### Scenario: An unknown rule is refused
+- **WHEN** a byte-level BPE file names a rule the loader does not hold
+- **THEN** the tokenizer is not built, and the error gives the name
+
+#### Scenario: A user-defined token is one token
+- **WHEN** a prompt holds `<think>` and the file declares it user-defined
+- **THEN** it is encoded as that one token, and decoding the ids gives `<think>` back
+
 ### Requirement: GGUF Ingestion Dequantizes Supported Block Formats
 
 The GGUF ingestor SHALL dequantize a tensor whose declared storage uses a supported GGUF block quantization format (`Q8_0`, `Q4_K`, or `Q5_K`) to `F32` before that tensor's shape/layout normalization (including any projection-weight transpose) runs, and SHALL report that tensor's dequantized `F32` storage dtype, byte size, and absence of quantization metadata in the returned Model Artifact -- never the original quantized values. Any GGUF `ggml_type` this ingestor's underlying parser does not itself recognize continues to fail at the parser layer, before this ingestor ever sees such a tensor.
